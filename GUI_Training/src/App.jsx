@@ -1,18 +1,50 @@
-
 import { useState, useEffect } from "react";
 import TrainingWorkspace from "./components/TrainingWorkspace";
 import ProjectOrganizer from "./components/ProjectOrganizer";
 import Login from "./components/Login";
 import "./App.css";
 
+const THEME_STORAGE_KEY = "theme-preference";
+
+function getInitialTheme() {
+  try {
+    const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (savedTheme === "dark" || savedTheme === "light") {
+      return savedTheme;
+    }
+  } catch {
+    // Ignore storage access errors and fall back to system preference
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches
+  ) {
+    return "dark";
+  }
+
+  return "light";
+}
+
 function App() {
   const [projects, setProjects] = useState([]);
   const [currentProject, setCurrentProject] = useState(null);
   const [currentPage, setCurrentPage] = useState("training");
+  const [theme, setTheme] = useState(getInitialTheme);
 
   // User authentication
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [theme]);
 
   // Check whether the user already has an active session
   useEffect(() => {
@@ -63,6 +95,10 @@ function App() {
 
     return () => controller.abort();
   }, [user]);
+
+  function toggleTheme() {
+    setTheme((prevTheme) => (prevTheme === "dark" ? "light" : "dark"));
+  }
 
   // Login
   function handleLogin(authenticatedUser) {
@@ -122,18 +158,42 @@ function App() {
     setCurrentPage("training");
   }
 
+  const themeToggleButton = (
+    <button
+      type="button"
+      className="theme-toggle-button"
+      onClick={toggleTheme}
+      aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
+      aria-pressed={theme === "dark"}
+    >
+      {theme === "dark" ? "Light Mode" : "Dark Mode"}
+    </button>
+  );
+
   // Wait until session verification is complete
   if (authLoading) {
-    return <p>Loading...</p>;
+    return (
+      <>
+        {themeToggleButton}
+        <p>Loading...</p>
+      </>
+    );
   }
 
   // Display login if no user is authenticated
   if (!user) {
-    return <Login onLogin={handleLogin} />;
+    return (
+      <>
+        {themeToggleButton}
+        <Login onLogin={handleLogin} />
+      </>
+    );
   }
 
   return (
     <>
+      {themeToggleButton}
+
       {currentProject === null ? (
         <ProjectOrganizer
           projects={projects}
