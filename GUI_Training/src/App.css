@@ -656,3 +656,29 @@
     grid-column: auto;
   }
 }
+
+.label-panel .label-delete-button {
+  margin-left: 4px;
+  color: #b33;
+  width: 18px;
+  height: 18px;
+  min-width: 0;
+  padding: 0;
+  font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.label-panel .label-delete-button:hover {
+  background-color: #ffe5e5;
+  color: #d00;
+}
+
+.label-panel .label-delete-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

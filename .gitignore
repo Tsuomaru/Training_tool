@@ -6,7 +6,30 @@ __pycache__/
 .vscode/
 GUI_backend/*.db
 GUI_backend/project_images/
+GUI_backend/previews/
 
 # React
 node_modules/
 dist/
+
+# Virtual environments
+venv/
+.venv/
+__pycache__/
+
+# Temporary integration scripts
+integrate_labels.py
+fix_label_controls.py
+
+# Backup files
+*.before-labels
+*.before-label-controls
+
+# Temporary text copies
+/LabelPanel.txt
+/MapComponent.txt
+/TrainingWorkspace.txt
+/app.txt
+
+# Generated previews
+GUI_backend/previews/

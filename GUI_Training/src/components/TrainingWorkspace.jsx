@@ -19,6 +19,8 @@ function TrainingWorkspace({
   const [hueInverted, setHueInverted] = useState(false)
   const [edgeDetected, setEdgeDetected] = useState(false)
   const [labelClasses, setLabelClasses] = useState([])
+  const [selectedLabelId, setSelectedLabelId] = useState(null)
+  useEffect(() => { setSelectedLabelId(null) }, [project?.id])
   const [annotations, setAnnotations] = useState([])
   const [selectedAnnotationId, setSelectedAnnotationId] = useState(null)
   const [projectLoaded, setProjectLoaded] = useState(false)
@@ -30,6 +32,32 @@ function TrainingWorkspace({
   const skipNextSaveRef = useRef(false)
 
   const mapRef = useRef(null)
+
+  function deleteAnnotation(id) {
+    if (!projectLoaded || !window.confirm('Delete this annotation permanently?')) return
+    setAnnotations(previous => previous.filter(a => a.id !== id))
+    setSelectedAnnotationId(previous => previous === id ? null : previous)
+  }
+
+  function deleteLabel(classId, subclassId = null) {
+    if (!projectLoaded) return
+    const parent = labelClasses.find(c => c.id === classId)
+    if (!parent) return
+    const target = subclassId === null ? parent : parent.subclasses.find(c => c.id === subclassId)
+    if (!target) return
+    const ids = new Set(subclassId === null
+      ? [classId, ...parent.subclasses.map(c => c.id)] : [subclassId])
+    const count = annotations.filter(a => ids.has(a.labelId)).length
+    if (!window.confirm(`Delete ${target.name} and ${count} associated annotation(s) permanently?`)) return
+    setActiveTool(null)
+    setSelectedLabelId(previous => ids.has(previous) ? null : previous)
+    setSelectedAnnotationId(previous => annotations.some(a => a.id === previous && ids.has(a.labelId)) ? null : previous)
+    setAnnotations(previous => previous.filter(a => !ids.has(a.labelId)))
+    setLabelClasses(previous => subclassId === null
+      ? previous.filter(c => c.id !== classId)
+      : previous.map(c => c.id === classId
+        ? { ...c, subclasses: c.subclasses.filter(sub => sub.id !== subclassId) } : c))
+  }
 
   const isAnalysisPage = page === 'analysis'
   const isVerificationPage = page === 'verification'
@@ -153,6 +181,25 @@ function TrainingWorkspace({
     annotation => annotation.id === selectedAnnotationId
   )
 
+  async function handleTrain() {
+    try {
+      const response = await fetch(
+        `/api/projects/${project.id}/training-data`
+      )
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.error || "Could not retrieve training data")
+      }
+
+      console.log("Training data:", data)
+
+    } catch (error) {
+      console.error("Training error:", error)
+    }
+  }
+
   return (
     <div className="training-workspace">
       <header className="workspace-header">
@@ -160,6 +207,7 @@ function TrainingWorkspace({
           {project.name}
           {isVerificationPage ? ' — Verification' : isAnalysisPage ? ' — Analysis' : ''}
         </h2>
+       
         <span className={`save-status save-status-${saveStatus}`} role="status">
           {saveStatus === 'saved' ? 'All changes saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save/load error' : 'Loading project…'}
         </span>
@@ -181,6 +229,7 @@ function TrainingWorkspace({
 
       {!isAnalysisPage && (
         <div className="workspace-toolbar">
+          
           <label className="import-button">
             Import TIFF
             <input
@@ -260,6 +309,14 @@ function TrainingWorkspace({
 
           <button onClick={() => mapRef.current?.redo()} disabled={!imageData || !projectLoaded}>
             Redo
+          </button>
+
+          <button
+            className="train-button"
+            onClick={handleTrain}
+            disabled={!projectLoaded || !imageData || annotations.length === 0}
+          >
+            Train Model
           </button>
 
           {isVerificationPage ? (
@@ -347,7 +404,12 @@ function TrainingWorkspace({
         <>
           <div className="workspace-content">
             <aside className="workspace-left">
-              <LabelPanel classes={labelClasses} setClasses={setLabelClasses} disabled={!projectLoaded} />
+              <LabelPanel classes={labelClasses} setClasses={setLabelClasses} disabled={!projectLoaded}
+                selectedLabelId={selectedLabelId} setSelectedLabelId={setSelectedLabelId}
+                annotations={annotations} selectedAnnotationId={selectedAnnotationId}
+                setSelectedAnnotationId={setSelectedAnnotationId}
+                onDeleteLabel={deleteLabel} onDeleteAnnotation={deleteAnnotation} />
+              {!selectedLabelId && <p>Select a label before drawing.</p>}
 
               <section className="image-info">
                 <h3>Image Information</h3>
@@ -404,6 +466,8 @@ function TrainingWorkspace({
                   hueInverted={isVerificationPage && hueInverted}
                   edgeDetected={isVerificationPage && edgeDetected}
                   activeTool={activeTool}
+                  selectedLabelId={selectedLabelId}
+                  labelClasses={labelClasses}
                   annotations={annotations}
                   onAnnotationsChange={setAnnotations}
                   selectedAnnotationId={selectedAnnotationId}

@@ -1,6 +1,33 @@
 import { useState } from 'react'
 
-function LabelPanel({ classes, setClasses, disabled = false }) {
+function LabelPanel({ classes, setClasses, disabled = false, selectedLabelId,
+  setSelectedLabelId, annotations = [], selectedAnnotationId, setSelectedAnnotationId,
+  onDeleteLabel, onDeleteAnnotation }) {
+  function deleteButton(name, action) {
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        title={`Delete ${name}`}
+        aria-label={`Delete ${name}`}
+        className="label-delete-button"
+        onClick={action}
+      >
+        ✕
+      </button>
+    )
+  }
+  function renderAnnotations(labelId) {
+    return annotations.filter(a => (a.labelId ?? null) === labelId).map(a => (
+      <div key={a.id} style={{ paddingLeft: 16 }}>
+        <button type="button" disabled={disabled} aria-pressed={a.id === selectedAnnotationId}
+          onClick={() => setSelectedAnnotationId(a.id)}>
+          {a.type} {a.id.slice(0, 8)}
+        </button>
+        {deleteButton(a.type, () => onDeleteAnnotation(a.id))}
+      </div>
+    ))
+  }
   const [newClassName, setNewClassName] = useState('')
   const [newSubclassNames, setNewSubclassNames] = useState({})
 
@@ -79,7 +106,9 @@ function LabelPanel({ classes, setClasses, disabled = false }) {
                   aria-expanded={labelClass.expanded}
                   disabled={disabled}
                 >{labelClass.expanded ? '▾' : '▸'}</button>
-                <strong title={labelClass.name}>{labelClass.name}</strong>
+                <button type="button" disabled={disabled} aria-pressed={selectedLabelId === labelClass.id}
+                  style={{ fontWeight: selectedLabelId === labelClass.id ? 'bold' : 'normal' }}
+                  onClick={() => setSelectedLabelId(labelClass.id)}>{labelClass.name}</button>
                 <input
                   className="label-visibility"
                   type="checkbox"
@@ -88,13 +117,18 @@ function LabelPanel({ classes, setClasses, disabled = false }) {
                   aria-label={`Show ${labelClass.name}`}
                   disabled={disabled}
                 />
+                {deleteButton(labelClass.name, () => onDeleteLabel(labelClass.id))}
               </div>
 
               {labelClass.expanded && (
                 <div className="label-subclasses">
+                  {renderAnnotations(labelClass.id)}
                   {labelClass.subclasses.map(subclass => (
-                    <div className="label-subclass" key={subclass.id}>
-                      <span title={subclass.name}>{subclass.name}</span>
+                    <div key={subclass.id}>
+                    <div className="label-subclass">
+                      <button type="button" disabled={disabled} aria-pressed={selectedLabelId === subclass.id}
+                        style={{ fontWeight: selectedLabelId === subclass.id ? 'bold' : 'normal' }}
+                        onClick={() => setSelectedLabelId(subclass.id)}>{subclass.name}</button>
                       <input
                         className="label-visibility"
                         type="checkbox"
@@ -103,6 +137,9 @@ function LabelPanel({ classes, setClasses, disabled = false }) {
                         aria-label={`Show ${subclass.name}`}
                         disabled={disabled}
                       />
+                      {deleteButton(subclass.name, () => onDeleteLabel(labelClass.id, subclass.id))}
+                    </div>
+                    {renderAnnotations(subclass.id)}
                     </div>
                   ))}
                   <form className="label-subclass-add" onSubmit={event => { event.preventDefault(); addSubclass(labelClass.id) }}>
@@ -124,6 +161,7 @@ function LabelPanel({ classes, setClasses, disabled = false }) {
           ))}
         </ul>
       )}
+      {annotations.some(a => a.labelId == null) && <div><h4>Unassigned annotations</h4>{renderAnnotations(null)}</div>}
     </section>
   )
 }

@@ -1,3 +1,4 @@
+import { createEditingStyle as createLabelEditingStyle } from 'ol/style/Style.js'
 import { useEffect, useRef, useImperativeHandle, forwardRef, useState, useCallback } from 'react'
 import Map from 'ol/Map.js'
 import View from 'ol/View.js'
@@ -28,12 +29,25 @@ function createHighlightStyle(color = 'yellow', width = 20) {
 const MapComponent = forwardRef(function MapComponent(
   { imageData, hueInverted = false, edgeDetected = false, activeTool = null,
     annotations = [], onAnnotationsChange, selectedAnnotationId,
-    onSelectedAnnotationChange },
+    onSelectedAnnotationChange, selectedLabelId = null, labelClasses = [] },
   ref
 ) {
   const mapElement = useRef(null)
   const mapInstance = useRef(null)
   const vectorSource = useRef(null)
+  const annotationLayerRef = useRef(null)
+  const selectedFeatureIdRef = useRef(selectedAnnotationId)
+  selectedFeatureIdRef.current = selectedAnnotationId
+  const visibilityRef = useRef(new Set())
+  const visibleIds = new Set()
+  for (const c of labelClasses) {
+    if (c.visible === false) continue
+    visibleIds.add(c.id)
+    for (const sub of c.subclasses || []) if (sub.visible !== false) visibleIds.add(sub.id)
+  }
+  visibilityRef.current = visibleIds
+  const canDraw = selectedLabelId != null && visibleIds.has(selectedLabelId)
+  const isVisible = feature => feature.get('labelId') == null || visibilityRef.current.has(feature.get('labelId'))
   const rasterLayerRef = useRef(null)
   const rasterExtentRef = useRef(null)
   const rasterProjectionRef = useRef(null)
@@ -58,6 +72,7 @@ const MapComponent = forwardRef(function MapComponent(
     )
     return collection.features.map(feature => ({
       id: String(feature.id),
+      labelId: feature.properties?.labelId ?? null,
       type: {
         Point: 'Point',
         LineString: 'Line',
@@ -123,7 +138,7 @@ const MapComponent = forwardRef(function MapComponent(
         Number(imageData.preview_height) || Math.min(height, 1200)
       ],
       projection,
-      interpolate: true
+      interpolate: false
     })
 
     const rasterLayer = new ImageLayer({
@@ -144,6 +159,17 @@ const MapComponent = forwardRef(function MapComponent(
 
     const annotations = new VectorSource()
     const annotationLayer = new VectorLayer({ source: annotations })
+    const defaultStyle = annotationLayer.getStyleFunction()
+    const editingStyles = createLabelEditingStyle()
+    annotationLayer.setStyle((feature, resolution) => {
+      if (!isVisible(feature)) return undefined
+      if (selectedFeatureIdRef.current != null &&
+          String(feature.getId()) === String(selectedFeatureIdRef.current)) {
+        return editingStyles[feature.getGeometry().getType()] || defaultStyle(feature, resolution)
+      }
+      return defaultStyle(feature, resolution)
+    })
+    annotationLayerRef.current = annotationLayer
     vectorSource.current = annotations
     undoStack.current = []
     redoStack.current = []
@@ -192,7 +218,9 @@ const MapComponent = forwardRef(function MapComponent(
   useEffect(() => {
     if (!mapReady || !vectorSource.current || !mapInstance.current) return
 
-    if (JSON.stringify(getAnnotations()) === JSON.stringify(annotations)) return
+    const normalized = annotations.map(a => ({ id: String(a.id), labelId: a.labelId ?? null,
+      type: a.type, geometry: a.geometry, projection: a.projection }))
+    if (JSON.stringify(getAnnotations()) === JSON.stringify(normalized)) return
 
     const projection = mapInstance.current.getView().getProjection()
     const featureCollection = {
@@ -200,7 +228,7 @@ const MapComponent = forwardRef(function MapComponent(
       features: annotations.map(annotation => ({
         type: 'Feature',
         id: annotation.id,
-        properties: {},
+        properties: { labelId: annotation.labelId ?? null },
         geometry: annotation.geometry
       }))
     }
@@ -219,7 +247,9 @@ const MapComponent = forwardRef(function MapComponent(
     if (!map || !mapReady) return undefined
 
     const select = new Select({
-      layers: map.getLayers().getArray().filter(layer => layer.getSource() === vectorSource.current)
+      layers: map.getLayers().getArray().filter(layer => layer.getSource() === vectorSource.current),
+      filter: feature => isVisible(feature),
+      style: null
     })
     select.on('select', event => {
       const feature = event.selected[0]
@@ -243,8 +273,15 @@ const MapComponent = forwardRef(function MapComponent(
     if (selectedAnnotationId === null || selectedAnnotationId === undefined) return
 
     const feature = vectorSource.current.getFeatureById(selectedAnnotationId)
-    if (feature) selection.push(feature)
-  }, [annotations, mapReady, selectedAnnotationId])
+    if (feature && isVisible(feature)) selection.push(feature)
+    else if (feature) selectionChangeRef.current?.(null)
+  }, [annotations, mapReady, selectedAnnotationId, labelClasses])
+
+  useEffect(() => {
+    vectorSource.current?.getFeatures().forEach(feature => feature.changed())
+    annotationLayerRef.current?.changed()
+    mapInstance.current?.render()
+  }, [labelClasses, mapReady, selectedAnnotationId])
 
   useEffect(() => {
     const rasterLayer = rasterLayerRef.current
@@ -264,7 +301,7 @@ const MapComponent = forwardRef(function MapComponent(
           Number(imageData.preview_height) || Math.min(Number(imageData.height) || 1, 1200)
         ],
         projection,
-        interpolate: true
+        interpolate: false
       }))
       return undefined
     }
@@ -316,7 +353,7 @@ const MapComponent = forwardRef(function MapComponent(
         imageExtent: extent,
         imageSize: [canvas.width, canvas.height],
         projection,
-        interpolate: true
+        interpolate: false
       }))
     }
     image.onerror = () => console.error('Could not load the image preview for edge detection.')
@@ -363,6 +400,7 @@ const MapComponent = forwardRef(function MapComponent(
     }[activeTool]
 
     if (!drawType || !vectorSource.current) return undefined
+    if (drawType !== 'Highlighter' && !canDraw) return undefined
 
     const targetSource = drawType === 'Highlighter' ? highlightSource : vectorSource.current
 
@@ -384,6 +422,7 @@ const MapComponent = forwardRef(function MapComponent(
 
     draw.on('drawend', event => {
       event.feature.setId(crypto.randomUUID())
+      if (drawType !== 'Highlighter') event.feature.set('labelId', selectedLabelId)
       undoStack.current.push({ feature: event.feature, source: targetSource })
       redoStack.current = []
       if (drawType !== 'Highlighter') {
@@ -397,10 +436,11 @@ const MapComponent = forwardRef(function MapComponent(
     drawInteraction.current = draw
 
     return () => {
+      draw.abortDrawing()
       map.removeInteraction(draw)
       if (drawInteraction.current === draw) drawInteraction.current = null
     }
-  }, [activeTool, highlightSource, mapReady, notifyAnnotationsChanged])
+  }, [activeTool, highlightSource, mapReady, notifyAnnotationsChanged, selectedLabelId, canDraw])
 
   return (
     <div
