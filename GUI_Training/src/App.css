@@ -94,6 +94,30 @@
   font-size: 20px;
 }
 
+.save-status {
+  margin-left: auto;
+  padding: 5px 9px;
+  border-radius: 4px;
+  color: #35523a;
+  font-size: 12px;
+}
+
+.save-status-saving,
+.save-status-loading {
+  color: #775900;
+}
+
+.save-status-error {
+  color: #9b1c1c;
+}
+
+.project-error {
+  margin: 0;
+  padding: 8px 15px;
+  background: #fff0f0;
+  color: #9b1c1c;
+}
+
 .workspace-toolbar {
   display: flex;
   gap: 10px;
@@ -319,6 +343,43 @@
 
 .workspace-right {
   border-left: 1px solid #bbb;
+}
+
+.workspace-right h3 {
+  margin: 0 0 9px;
+  font-size: 15px;
+}
+
+.workspace-right h3:not(:first-child) {
+  margin-top: 20px;
+}
+
+.annotation-coordinates {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.annotation-list {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.annotation-list button {
+  width: 100%;
+  padding: 6px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.annotation-list button.annotation-selected {
+  background: #cfe3ff;
+  border-color: #3979c9;
 }
 
 .workspace-viewer {

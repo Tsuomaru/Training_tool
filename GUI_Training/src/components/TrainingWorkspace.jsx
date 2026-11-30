@@ -19,6 +19,15 @@ function TrainingWorkspace({
   const [hueInverted, setHueInverted] = useState(false)
   const [edgeDetected, setEdgeDetected] = useState(false)
   const [labelClasses, setLabelClasses] = useState([])
+  const [annotations, setAnnotations] = useState([])
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState(null)
+  const [projectLoaded, setProjectLoaded] = useState(false)
+  const [projectLoadError, setProjectLoadError] = useState('')
+  const [saveStatus, setSaveStatus] = useState('loading')
+  const [projectActionError, setProjectActionError] = useState('')
+  const saveQueueRef = useRef(Promise.resolve())
+  const saveSequenceRef = useRef(0)
+  const skipNextSaveRef = useRef(false)
 
   const mapRef = useRef(null)
 
@@ -26,17 +35,93 @@ function TrainingWorkspace({
   const isVerificationPage = page === 'verification'
 
   useEffect(() => {
-    // Do not carry an active drawing interaction between screens.
+    // Reset the map interaction when moving between project screens.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setActiveTool(null)
   }, [page])
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadProjectState() {
+      try {
+        const response = await fetch(`/api/projects/${project.id}/state`)
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || 'Could not load project data')
+        if (cancelled) return
+
+        skipNextSaveRef.current = true
+        setImageData(data.image)
+        setAnnotations(data.annotations)
+        setLabelClasses(data.labelClasses)
+        setProjectLoaded(true)
+        setSaveStatus('saved')
+      } catch (error) {
+        if (cancelled) return
+        setProjectLoadError(error.message)
+        setSaveStatus('error')
+      }
+    }
+
+    loadProjectState()
+    return () => {
+      cancelled = true
+    }
+  }, [project.id])
+
+  useEffect(() => {
+    if (!projectLoaded) return
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false
+      return
+    }
+
+    const sequence = ++saveSequenceRef.current
+    setSaveStatus('saving')
+    const timer = window.setTimeout(() => {
+      const save = saveQueueRef.current.catch(() => {}).then(async () => {
+        const response = await fetch(`/api/projects/${project.id}/state`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ annotations, labelClasses })
+        })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Could not save project data')
+      })
+      saveQueueRef.current = save
+      save.then(() => {
+        if (sequence === saveSequenceRef.current) {
+          setSaveStatus('saved')
+          setProjectActionError('')
+        }
+      }).catch(error => {
+        if (sequence === saveSequenceRef.current) {
+          setSaveStatus('error')
+          setProjectActionError(error.message)
+        }
+      })
+    }, 350)
+
+    return () => window.clearTimeout(timer)
+  }, [annotations, labelClasses, project.id, projectLoaded])
 
   async function handleImageUpload(event) {
     const file = event.target.files[0]
     if (!file) return
 
+    if (imageData && !window.confirm(
+      'Replacing this TIFF will clear annotations because their coordinates belong to the current image. Continue?'
+    )) {
+      event.target.value = ''
+      return
+    }
+
     const formData = new FormData()
     formData.append('file', file)
+    formData.append('project_id', project.id)
+    if (imageData) formData.append('replace_image', 'true')
     setUploading(true)
+    setProjectActionError('')
 
     try {
       const response = await fetch('/api/upload-tiff', {
@@ -51,16 +136,22 @@ function TrainingWorkspace({
       }
 
       setImageData(data)
+      setAnnotations([])
+      setSelectedAnnotationId(null)
       setHueInverted(false)
       setEdgeDetected(false)
       setActiveTool(null)
     } catch (error) {
-      alert(error.message)
+      setProjectActionError(error.message)
     } finally {
       setUploading(false)
       event.target.value = ''
     }
   }
+
+  const selectedAnnotation = annotations.find(
+    annotation => annotation.id === selectedAnnotationId
+  )
 
   return (
     <div className="training-workspace">
@@ -69,6 +160,9 @@ function TrainingWorkspace({
           {project.name}
           {isVerificationPage ? ' — Verification' : isAnalysisPage ? ' — Analysis' : ''}
         </h2>
+        <span className={`save-status save-status-${saveStatus}`} role="status">
+          {saveStatus === 'saved' ? 'All changes saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save/load error' : 'Loading project…'}
+        </span>
 
         {isVerificationPage ? (
           <button onClick={onBackToTraining}>
@@ -93,6 +187,7 @@ function TrainingWorkspace({
               type="file"
               accept=".tif,.tiff"
               onChange={handleImageUpload}
+              disabled={!projectLoaded || uploading}
               style={{ display: 'none' }}
             />
           </label>
@@ -111,7 +206,7 @@ function TrainingWorkspace({
             <button
               className={activeTool === 'Point' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Point' ? null : 'Point')}
-              disabled={!imageData}
+              disabled={!imageData || !projectLoaded}
               aria-pressed={activeTool === 'Point'}
             >
               Point
@@ -122,7 +217,7 @@ function TrainingWorkspace({
             <button
               className={edgeDetected ? 'tool-active' : ''}
               onClick={() => setEdgeDetected(current => !current)}
-              disabled={!imageData}
+              disabled={!imageData || !projectLoaded}
               aria-pressed={edgeDetected}
               title="Toggle Sobel edge detection on the image"
             >
@@ -132,7 +227,7 @@ function TrainingWorkspace({
             <button
               className={activeTool === 'Line' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Line' ? null : 'Line')}
-              disabled={!imageData}
+              disabled={!imageData || !projectLoaded}
               aria-pressed={activeTool === 'Line'}
             >
               Line
@@ -142,7 +237,7 @@ function TrainingWorkspace({
           <button
             className={activeTool === 'Polygon' ? 'tool-active' : ''}
             onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
-            disabled={!imageData}
+            disabled={!imageData || !projectLoaded}
             aria-pressed={activeTool === 'Polygon'}
           >
             Polygon
@@ -152,18 +247,18 @@ function TrainingWorkspace({
             <button
               className={activeTool === 'Highlighter' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Highlighter' ? null : 'Highlighter')}
-              disabled={!imageData}
+              disabled={!imageData || !projectLoaded}
               aria-pressed={activeTool === 'Highlighter'}
             >
               Highlighter
             </button>
           )}
 
-          <button onClick={() => mapRef.current?.undo()} disabled={!imageData}>
+          <button onClick={() => mapRef.current?.undo()} disabled={!imageData || !projectLoaded}>
             Undo
           </button>
 
-          <button onClick={() => mapRef.current?.redo()} disabled={!imageData}>
+          <button onClick={() => mapRef.current?.redo()} disabled={!imageData || !projectLoaded}>
             Redo
           </button>
 
@@ -183,6 +278,9 @@ function TrainingWorkspace({
           )}
         </div>
       )}
+
+      {projectLoadError && <p className="project-error" role="alert">{projectLoadError}</p>}
+      {projectActionError && <p className="project-error" role="alert">{projectActionError}</p>}
 
       {isAnalysisPage ? (
         <main className="analysis-page">
@@ -249,7 +347,7 @@ function TrainingWorkspace({
         <>
           <div className="workspace-content">
             <aside className="workspace-left">
-              <LabelPanel classes={labelClasses} setClasses={setLabelClasses} />
+              <LabelPanel classes={labelClasses} setClasses={setLabelClasses} disabled={!projectLoaded} />
 
               <section className="image-info">
                 <h3>Image Information</h3>
@@ -295,7 +393,9 @@ function TrainingWorkspace({
             </aside>
 
             <main className="workspace-viewer">
-              {uploading ? (
+              {!projectLoaded ? (
+                <p>{projectLoadError ? 'Project data could not be loaded.' : 'Loading project data...'}</p>
+              ) : uploading ? (
                 <p>Loading TIFF image...</p>
               ) : imageData ? (
                 <MapComponent
@@ -304,6 +404,10 @@ function TrainingWorkspace({
                   hueInverted={isVerificationPage && hueInverted}
                   edgeDetected={isVerificationPage && edgeDetected}
                   activeTool={activeTool}
+                  annotations={annotations}
+                  onAnnotationsChange={setAnnotations}
+                  selectedAnnotationId={selectedAnnotationId}
+                  onSelectedAnnotationChange={setSelectedAnnotationId}
                 />
               ) : (
                 <p>No TIFF image imported</p>
@@ -311,12 +415,44 @@ function TrainingWorkspace({
             </main>
 
             <aside className="workspace-right">
-              <h3>Selected Point</h3>
-              <p>X: —</p>
-              <p>Y: —</p>
+              <h3>Selected Annotation</h3>
+              {selectedAnnotation ? (
+                <>
+                  <p>Type: {selectedAnnotation.type}</p>
+                  {selectedAnnotation.type === 'Point' ? (
+                    <>
+                      <p>X: {selectedAnnotation.geometry.coordinates[0]}</p>
+                      <p>Y: {selectedAnnotation.geometry.coordinates[1]}</p>
+                    </>
+                  ) : (
+                    <pre className="annotation-coordinates">
+                      {JSON.stringify(selectedAnnotation.geometry.coordinates, null, 2)}
+                    </pre>
+                  )}
+                </>
+              ) : (
+                <p>Select a point, line, or polygon to see its details.</p>
+              )}
 
-              <h3>Labeled Points</h3>
-              <p>No labels created</p>
+              <h3>Annotations</h3>
+              {annotations.length ? (
+                <ul className="annotation-list">
+                  {annotations.map(annotation => (
+                    <li key={annotation.id}>
+                      <button
+                        type="button"
+                        className={annotation.id === selectedAnnotationId ? 'annotation-selected' : ''}
+                        aria-pressed={annotation.id === selectedAnnotationId}
+                        onClick={() => setSelectedAnnotationId(annotation.id)}
+                      >
+                        {annotation.type} {annotation.id.slice(0, 8)}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No annotations created</p>
+              )}
             </aside>
           </div>
 
@@ -335,6 +471,10 @@ function TrainingWorkspace({
               {isVerificationPage && hueInverted && Number(imageData?.bands) < 3
                 ? 'Grayscale image: tonal inversion (no hue channel)'
                 : (imageData?.crs || 'No projection')}
+            </span>
+
+            <span aria-live="polite">
+              {saveStatus === 'saved' ? 'Saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save error' : 'Loading…'}
             </span>
           </footer>
         </>

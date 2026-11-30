@@ -1,8 +1,8 @@
 import { useState } from 'react'
 
-function LabelPanel({ classes, setClasses }) {
+function LabelPanel({ classes, setClasses, disabled = false }) {
   const [newClassName, setNewClassName] = useState('')
-  const [newSubclassName, setNewSubclassName] = useState('')
+  const [newSubclassNames, setNewSubclassNames] = useState({})
 
   function addClass() {
     const name = newClassName.trim()
@@ -19,7 +19,7 @@ function LabelPanel({ classes, setClasses }) {
   }
 
   function addSubclass(classId) {
-    const name = newSubclassName.trim()
+    const name = (newSubclassNames[classId] || '').trim()
     if (!name) return
 
     const subclass = { id: crypto.randomUUID(), name, visible: true }
@@ -28,7 +28,7 @@ function LabelPanel({ classes, setClasses }) {
         ? { ...labelClass, subclasses: [...labelClass.subclasses, subclass] }
         : labelClass
     ))
-    setNewSubclassName('')
+    setNewSubclassNames(previous => ({ ...previous, [classId]: '' }))
   }
 
   function toggleVisibility(classId, subclassId = null) {
@@ -59,8 +59,9 @@ function LabelPanel({ classes, setClasses }) {
           placeholder="New class name"
           value={newClassName}
           onChange={event => setNewClassName(event.target.value)}
+          disabled={disabled}
         />
-        <button type="submit" className="label-add-button">Add</button>
+        <button type="submit" className="label-add-button" disabled={disabled}>Add</button>
       </form>
 
       {classes.length === 0 ? (
@@ -76,6 +77,7 @@ function LabelPanel({ classes, setClasses }) {
                   onClick={() => toggleExpanded(labelClass.id)}
                   aria-label={`${labelClass.expanded ? 'Collapse' : 'Expand'} ${labelClass.name}`}
                   aria-expanded={labelClass.expanded}
+                  disabled={disabled}
                 >{labelClass.expanded ? '▾' : '▸'}</button>
                 <strong title={labelClass.name}>{labelClass.name}</strong>
                 <input
@@ -84,6 +86,7 @@ function LabelPanel({ classes, setClasses }) {
                   checked={labelClass.visible}
                   onChange={() => toggleVisibility(labelClass.id)}
                   aria-label={`Show ${labelClass.name}`}
+                  disabled={disabled}
                 />
               </div>
 
@@ -98,6 +101,7 @@ function LabelPanel({ classes, setClasses }) {
                         checked={subclass.visible}
                         onChange={() => toggleVisibility(labelClass.id, subclass.id)}
                         aria-label={`Show ${subclass.name}`}
+                        disabled={disabled}
                       />
                     </div>
                   ))}
@@ -105,10 +109,14 @@ function LabelPanel({ classes, setClasses }) {
                     <input
                       aria-label={`Subclass name for ${labelClass.name}`}
                       placeholder="New subclass"
-                      value={newSubclassName}
-                      onChange={event => setNewSubclassName(event.target.value)}
+                      value={newSubclassNames[labelClass.id] || ''}
+                      onChange={event => setNewSubclassNames(previous => ({
+                        ...previous,
+                        [labelClass.id]: event.target.value
+                      }))}
+                      disabled={disabled}
                     />
-                    <button type="submit">Add</button>
+                    <button type="submit" disabled={disabled}>Add</button>
                   </form>
                 </div>
               )}

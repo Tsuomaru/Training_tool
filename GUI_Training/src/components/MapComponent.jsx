@@ -1,4 +1,4 @@
-import { useEffect, useRef, useImperativeHandle, forwardRef, useState } from 'react'
+import { useEffect, useRef, useImperativeHandle, forwardRef, useState, useCallback } from 'react'
 import Map from 'ol/Map.js'
 import View from 'ol/View.js'
 import ImageLayer from 'ol/layer/Image.js'
@@ -8,14 +8,13 @@ import VectorSource from 'ol/source/Vector.js'
 import Stroke from 'ol/style/Stroke.js'
 import Style from 'ol/style/Style.js'
 import Draw from 'ol/interaction/Draw.js'
+import Select from 'ol/interaction/Select.js'
 import { get as getProjection } from 'ol/proj.js'
 import Projection from 'ol/proj/Projection.js'
+import GeoJSON from 'ol/format/GeoJSON.js'
 import 'ol/ol.css'
-import TileLayer from 'ol/layer/Tile'
-// import TileLayer from 'ol/layer/WebGLTile.js'
-import GeoTIFF from 'ol/source/GeoTIFF.js'
 
-function createHighlightStyle(color = 'yellow', opacity = 0.5, width = 20) {
+function createHighlightStyle(color = 'yellow', width = 20) {
   return new Style({
     stroke: new Stroke({
       color: color,
@@ -28,7 +27,8 @@ function createHighlightStyle(color = 'yellow', opacity = 0.5, width = 20) {
 
 const MapComponent = forwardRef(function MapComponent(
   { imageData, hueInverted = false, edgeDetected = false, activeTool = null,
-    bandSelection = {r:1,g:2,b:3} },
+    annotations = [], onAnnotationsChange, selectedAnnotationId,
+    onSelectedAnnotationChange },
   ref
 ) {
   const mapElement = useRef(null)
@@ -38,29 +38,62 @@ const MapComponent = forwardRef(function MapComponent(
   const rasterExtentRef = useRef(null)
   const rasterProjectionRef = useRef(null)
   const drawInteraction = useRef(null)
+  const selectInteraction = useRef(null)
   const undoStack = useRef([])
   const redoStack = useRef([])
+  const annotationsChangeRef = useRef(onAnnotationsChange)
+  const selectionChangeRef = useRef(onSelectedAnnotationChange)
   const [mapReady, setMapReady] = useState(false)
+
+  annotationsChangeRef.current = onAnnotationsChange
+  selectionChangeRef.current = onSelectedAnnotationChange
+
+  const getAnnotations = useCallback((features = null) => {
+    if (!mapInstance.current || !vectorSource.current) return []
+
+    const projection = mapInstance.current.getView().getProjection()
+    const collection = new GeoJSON().writeFeaturesObject(
+      features || vectorSource.current.getFeatures(),
+      { dataProjection: projection, featureProjection: projection }
+    )
+    return collection.features.map(feature => ({
+      id: String(feature.id),
+      type: {
+        Point: 'Point',
+        LineString: 'Line',
+        Polygon: 'Polygon'
+      }[feature.geometry.type],
+      geometry: feature.geometry,
+      projection: projection.getCode()
+    }))
+  }, [])
+
+  const notifyAnnotationsChanged = useCallback((features = null) => {
+    annotationsChangeRef.current?.(getAnnotations(features))
+  }, [getAnnotations])
 
   useImperativeHandle(ref, () => ({
     undo() {
       const entry = undoStack.current.pop()
       if (!entry || !vectorSource.current) return
       entry.source.removeFeature(entry.feature)
-      // vectorSource.current.removeFeature(feature)
       redoStack.current.push(entry)
+      if (String(entry.feature.getId()) === String(selectedAnnotationId)) {
+        selectionChangeRef.current?.(null)
+      }
+      notifyAnnotationsChanged()
     },
     redo() {
       const entry = redoStack.current.pop()
       if (!entry || !vectorSource.current) return
-      entry.source.addFeatures(entry.feature)
-      // vectorSource.current.addFeature(feature)
+      entry.source.addFeature(entry.feature)
       undoStack.current.push(entry)
+      notifyAnnotationsChanged()
     },
     getZoom() {
       return mapInstance.current?.getView().getZoom() ?? null
     }
-  }), [])
+  }), [notifyAnnotationsChanged, selectedAnnotationId])
 
   useEffect(() => {
     if (!imageData?.preview || !mapElement.current) return undefined
@@ -143,6 +176,10 @@ const MapComponent = forwardRef(function MapComponent(
         map.removeInteraction(drawInteraction.current)
         drawInteraction.current = null
       }
+      if (selectInteraction.current) {
+        map.removeInteraction(selectInteraction.current)
+        selectInteraction.current = null
+      }
       map.setTarget(undefined)
       mapInstance.current = null
       vectorSource.current = null
@@ -151,6 +188,63 @@ const MapComponent = forwardRef(function MapComponent(
       rasterProjectionRef.current = null
     }
   }, [imageData])
+
+  useEffect(() => {
+    if (!mapReady || !vectorSource.current || !mapInstance.current) return
+
+    if (JSON.stringify(getAnnotations()) === JSON.stringify(annotations)) return
+
+    const projection = mapInstance.current.getView().getProjection()
+    const featureCollection = {
+      type: 'FeatureCollection',
+      features: annotations.map(annotation => ({
+        type: 'Feature',
+        id: annotation.id,
+        properties: {},
+        geometry: annotation.geometry
+      }))
+    }
+    const features = new GeoJSON().readFeatures(featureCollection, {
+      dataProjection: projection,
+      featureProjection: projection
+    })
+    vectorSource.current.clear(true)
+    vectorSource.current.addFeatures(features)
+    undoStack.current = []
+    redoStack.current = []
+  }, [annotations, getAnnotations, mapReady])
+
+  useEffect(() => {
+    const map = mapInstance.current
+    if (!map || !mapReady) return undefined
+
+    const select = new Select({
+      layers: map.getLayers().getArray().filter(layer => layer.getSource() === vectorSource.current)
+    })
+    select.on('select', event => {
+      const feature = event.selected[0]
+      selectionChangeRef.current?.(feature ? String(feature.getId()) : null)
+    })
+    map.addInteraction(select)
+    selectInteraction.current = select
+
+    return () => {
+      map.removeInteraction(select)
+      if (selectInteraction.current === select) selectInteraction.current = null
+    }
+  }, [mapReady])
+
+  useEffect(() => {
+    const select = selectInteraction.current
+    if (!select || !vectorSource.current) return
+
+    const selection = select.getFeatures()
+    selection.clear()
+    if (selectedAnnotationId === null || selectedAnnotationId === undefined) return
+
+    const feature = vectorSource.current.getFeatureById(selectedAnnotationId)
+    if (feature) selection.push(feature)
+  }, [annotations, mapReady, selectedAnnotationId])
 
   useEffect(() => {
     const rasterLayer = rasterLayerRef.current
@@ -250,7 +344,7 @@ const MapComponent = forwardRef(function MapComponent(
     if (!map || !mapReady) return
     map.addLayer(highlightLayer)
     return () => map.removeLayer(highlightLayer)
-  }, [mapReady])
+  }, [highlightLayer, mapReady])
 
   useEffect(() => {
     const map = mapInstance.current
@@ -289,8 +383,14 @@ const MapComponent = forwardRef(function MapComponent(
     }
 
     draw.on('drawend', event => {
+      event.feature.setId(crypto.randomUUID())
       undoStack.current.push({ feature: event.feature, source: targetSource })
       redoStack.current = []
+      if (drawType !== 'Highlighter') {
+        const features = vectorSource.current.getFeatures()
+        if (!features.includes(event.feature)) features.push(event.feature)
+        notifyAnnotationsChanged(features)
+      }
     })
 
     map.addInteraction(draw)
@@ -300,7 +400,7 @@ const MapComponent = forwardRef(function MapComponent(
       map.removeInteraction(draw)
       if (drawInteraction.current === draw) drawInteraction.current = null
     }
-  }, [activeTool, mapReady])
+  }, [activeTool, highlightSource, mapReady, notifyAnnotationsChanged])
 
   return (
     <div
