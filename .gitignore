@@ -33,3 +33,6 @@ fix_label_controls.py
 
 # Generated previews
 GUI_backend/previews/
+
+# Old virtual environment
+venv_old/

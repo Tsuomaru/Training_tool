@@ -7,24 +7,28 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import rasterio
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, session
 import hashlib
 from PIL import Image
 from rasterio.enums import Resampling
 from ImageProcessing import read_tiff, convert_annotation_to_pixels
-
+from database import DB_PATH, get_connection, initialize_database
+from auth import auth, login_required
+from projects import projects
 
 app = Flask(__name__)
+app.config["SECRET_KEY"] = os.environ["FLASK_SECRET_KEY"]
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-DB_PATH = Path(
-    os.environ.get("TRAINING_TOOL_DB_PATH", Path(__file__).parent / "projects.db")
-)
+app.register_blueprint(auth, url_prefix="/api/auth")
+app.register_blueprint(projects, url_prefix="/api/projects")
+
 IMAGE_STORAGE_PATH = Path(
     os.environ.get(
         "TRAINING_TOOL_IMAGE_STORAGE_PATH",
@@ -70,77 +74,19 @@ def valid_geometry_coordinates(geometry_type, coordinates):
         )
     return False
 
-
-@contextmanager
-def get_connection():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
-def initialize_database():
-    with get_connection() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                status TEXT NOT NULL,
-                training_attempt INTEGER NOT NULL
-            )
-            """
-        )
-        project_columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(projects)")
-        }
-        for column, definition in (
-            ("image_path", "TEXT"),
-            ("image_filename", "TEXT"),
-            ("image_metadata_json", "TEXT"),
-        ):
-            if column not in project_columns:
-                connection.execute(f"ALTER TABLE projects ADD COLUMN {column} {definition}")
-
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS annotations (
-                id TEXT NOT NULL,
-                project_id TEXT NOT NULL,
-                annotation_type TEXT NOT NULL
-                    CHECK (annotation_type IN ('Point', 'Line', 'Polygon')),
-                geometry_json TEXT NOT NULL,
-                projection TEXT NOT NULL,
-                label_id TEXT,
-                PRIMARY KEY (project_id, id),
-                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-            )
-            """
-        )
-        annotation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(annotations)")}
-        if "label_id" not in annotation_columns:
-            connection.execute("ALTER TABLE annotations ADD COLUMN label_id TEXT")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS project_labels (
-                project_id TEXT PRIMARY KEY,
-                label_classes_json TEXT NOT NULL,
-                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-            )
-            """
-        )
-
-def make_image_response(file_path: Path, filename: str) -> dict:
+def make_image_response(
+    file_path: Path,
+    filename: str,
+    project_id: str
+) -> dict:
     info = read_tiff(file_path)
 
-    preview_dir = Path(__file__).resolve().parent / "previews"
+    preview_dir = (
+        Path(__file__).resolve().parent
+        / "previews"
+        / str(uuid.UUID(project_id))
+    )
+
     preview_dir.mkdir(parents=True, exist_ok=True)
 
     # Generate a unique preview filename
@@ -203,7 +149,7 @@ def make_image_response(file_path: Path, filename: str) -> dict:
     return {
         "filename": filename,
         **info,
-        "preview": f"/api/previews/{preview_name}",
+        "preview": f"/api/previews/{project_id}/{preview_name}",
         "preview_width": preview_width,
         "preview_height": preview_height,
     }
@@ -310,54 +256,8 @@ def home():
 def test():
     return {"message": "Connected to Flask!"}
 
-
-@app.route("/api/projects", methods=["GET"])
-def get_projects():
-    with get_connection() as connection:
-        rows = connection.execute("SELECT * FROM projects").fetchall()
-
-    projects = [
-        {
-            "id": row["id"],
-            "name": row["name"],
-            "status": row["status"],
-            "trainingAttempt": row["training_attempt"],
-        }
-        for row in rows
-    ]
-    return jsonify(projects)
-
-
-@app.route("/api/projects", methods=["POST"])
-def create_project():
-    data = request.get_json(silent=True) or {}
-    name = data.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return jsonify({"error": "Project name is required"}), 400
-
-    project = {
-        "id": str(uuid.uuid4()),
-        "name": name.strip(),
-        "status": "Training",
-        "trainingAttempt": 1,
-    }
-    with get_connection() as connection:
-        connection.execute(
-            """
-            INSERT INTO projects (id, name, status, training_attempt)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                project["id"],
-                project["name"],
-                project["status"],
-                project["trainingAttempt"],
-            ),
-        )
-    return jsonify(project), 201
-
-
 @app.route("/api/projects/<project_id>/state", methods=["GET", "PUT"])
+@login_required
 def project_state(project_id):
     try:
         normalized_project_id = str(uuid.UUID(project_id))
@@ -366,7 +266,8 @@ def project_state(project_id):
 
     with get_connection() as connection:
         project = connection.execute(
-            "SELECT * FROM projects WHERE id = ?", (normalized_project_id,)
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
+            (normalized_project_id, session["user_id"]),
         ).fetchone()
         if project is None:
             return jsonify({"error": "Project not found"}), 404
@@ -441,7 +342,11 @@ def project_state(project_id):
             image_path = project_image_path(
                 normalized_project_id, project["image_path"]
             )
-            image = make_image_response(image_path, project["image_filename"])
+            image = make_image_response(
+                image_path,
+                project["image_filename"],
+                normalized_project_id
+            )
             image.update(json.loads(project["image_metadata_json"]))
         except (OSError, ValueError, json.JSONDecodeError) as error:
             app.logger.exception("Could not load stored project image")
@@ -465,6 +370,7 @@ def project_state(project_id):
     )
 
 @app.route("/api/projects/<project_id>/training-data", methods=["GET"])
+@login_required
 def get_training_data(project_id):
 
     try:
@@ -475,8 +381,8 @@ def get_training_data(project_id):
     with get_connection() as connection:
 
         project = connection.execute(
-            "SELECT * FROM projects WHERE id = ?",
-            (normalized_project_id,)
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
+            (normalized_project_id, session["user_id"]),
         ).fetchone()
 
         if project is None:
@@ -557,6 +463,7 @@ def get_training_data(project_id):
     })
 
 @app.route("/api/upload-tiff", methods=["POST"])
+@login_required
 def upload_tiff():
     project_id = request.form.get("project_id", "")
     try:
@@ -566,7 +473,8 @@ def upload_tiff():
 
     with get_connection() as connection:
         project = connection.execute(
-            "SELECT * FROM projects WHERE id = ?", (normalized_project_id,)
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
+            (normalized_project_id, session["user_id"]),
         ).fetchone()
         if project is None:
             return jsonify({"error": "Project not found"}), 404
@@ -607,7 +515,11 @@ def upload_tiff():
         ) as temporary_file:
             temporary_path = Path(temporary_file.name)
         uploaded_file.save(temporary_path)
-        image_data = make_image_response(temporary_path, uploaded_file.filename)
+        image_data = make_image_response(
+            temporary_path,
+            uploaded_file.filename,
+            normalized_project_id
+        )
         metadata = {
             key: value
             for key, value in image_data.items()
@@ -617,19 +529,23 @@ def upload_tiff():
         temporary_path = None
 
         with get_connection() as connection:
-            connection.execute(
+            result = connection.execute(
                 """
                 UPDATE projects
                 SET image_path = ?, image_filename = ?, image_metadata_json = ?
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
                 (
                     stored_relative_path,
                     uploaded_file.filename,
                     json.dumps(metadata),
                     normalized_project_id,
+                    session["user_id"],
                 ),
             )
+
+            if result.rowcount != 1:
+                raise ValueError("Project not found or access denied")
             if existing_image:
                 connection.execute(
                     "DELETE FROM annotations WHERE project_id = ?",
@@ -667,15 +583,46 @@ def upload_tiff():
         image_data["warning"] = cleanup_warning
     return jsonify(image_data), 201
 
-@app.route("/api/previews/<filename>", methods=["GET"])
-def serve_preview(filename):
-    preview_dir = Path(__file__).resolve().parent / "previews"
 
-    return send_from_directory(
+@app.route(
+    "/api/previews/<project_id>/<filename>",
+    methods=["GET"]
+)
+@login_required
+def serve_preview(project_id, filename):
+
+    try:
+        normalized_project_id = str(uuid.UUID(project_id))
+    except ValueError:
+        return jsonify({"error": "Project not found"}), 404
+
+    with get_connection() as connection:
+        project = connection.execute(
+            """
+            SELECT id FROM projects
+            WHERE id = ? AND user_id = ?
+            """,
+            (normalized_project_id, session["user_id"]),
+        ).fetchone()
+
+    if project is None:
+        return jsonify({"error": "Project not found"}), 404
+
+    preview_dir = (
+        Path(__file__).resolve().parent
+        / "previews"
+        / normalized_project_id
+    )
+
+    response = send_from_directory(
         preview_dir,
         filename,
         mimetype="image/png"
     )
+
+    response.headers["Cache-Control"] = "private, no-store"
+
+    return response
 
 initialize_database()
 
