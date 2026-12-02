@@ -2,6 +2,10 @@
 import BandPanel from './BandPanel'
 import LabelPanel from './LabelPanel'
 import MapComponent from './MapComponent'
+import HighlighterPanel, {
+  DEFAULT_HIGHLIGHT_LAYERS,
+  DEFAULT_HIGHLIGHT_SIZE
+} from './HighlighterPanel'
 import { useEffect, useRef, useState } from 'react'
 
 function defaultBandSelection(bandCount) {
@@ -26,8 +30,17 @@ function TrainingWorkspace({
   const [bandSelection, setBandSelection] = useState(defaultBandSelection(1))
   const [bandStrengths, setBandStrengths] = useState( {r:0,g:0,b:0} )
   const [labelClasses, setLabelClasses] = useState([])
+  const [highlightLayers, setHighlightLayers] = useState(DEFAULT_HIGHLIGHT_LAYERS)
+  const [activeHighlightId, setActiveHighlightId] = useState(DEFAULT_HIGHLIGHT_LAYERS[0].id)
+  const [highlightSize, setHighlightSize] = useState(DEFAULT_HIGHLIGHT_SIZE)
 
   const mapRef = useRef(null)
+
+  function updateHighlightLayer(id, changes) {
+    setHighlightLayers(current =>
+      current.map(layer => (layer.id === id ? { ...layer, ...changes } : layer))
+    )
+  }
 
   const isAnalysisPage = page === 'analysis'
   const isVerificationPage = page === 'verification'
@@ -173,6 +186,28 @@ function TrainingWorkspace({
             Polygon
           </button>
 
+          {isVerificationPage && (
+            <button
+              className={activeTool === 'Highlighter' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Highlighter' ? null : 'Highlighter')}
+              disabled={!imageData}
+              aria-pressed={activeTool === 'Highlighter'}
+            >
+              Highlighter
+            </button>
+        
+          )}
+          {isVerificationPage && (
+            <button
+              className={activeTool === 'Eraser' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Eraser' ? null : 'Eraser')}
+              disabled={!imageData}
+              aria-pressed={activeTool === 'Eraser'}
+            >
+              Highlight Eraser
+            </button>
+          )}
+
           <button onClick={() => mapRef.current?.undo()} disabled={!imageData}>
             Undo
           </button>
@@ -314,7 +349,7 @@ function TrainingWorkspace({
               />
             </aside>
 
-            <main className="workspace-viewer">
+            <main className="workspace-viewer" style={{ position: 'relative' }}>
               {uploading ? (
                 <p>Loading TIFF image...</p>
               ) : imageData ? (
@@ -326,9 +361,22 @@ function TrainingWorkspace({
                   activeTool={activeTool}
                   bandSelection={bandSelection}
                   bandStrengths={bandStrengths}
+                  highlightLayers={highlightLayers}
+                  activeHighlightId={activeHighlightId}
+                  highlightSize={highlightSize}
                 />
               ) : (
                 <p>No TIFF image imported</p>
+              )}
+              {imageData && !uploading && activeTool === 'Highlighter' && (
+                <HighlighterPanel
+                  layers={highlightLayers}
+                  activeId={activeHighlightId}
+                  size={highlightSize}
+                  onSelectLayer={setActiveHighlightId}
+                  onChangeLayer={updateHighlightLayer}
+                  onChangeSize={setHighlightSize}
+                />
               )}
             </main>
 
