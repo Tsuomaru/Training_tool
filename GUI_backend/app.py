@@ -1,250 +1,156 @@
-from __future__ import annotations
 
-import base64
+from flask import Flask, request, jsonify
+import csv
+from collections import Counter
 import json
-import math
-import os
 import sqlite3
-import tempfile
 import uuid
-from io import BytesIO
 from pathlib import Path
-
-import numpy as np
+from PIL import Image, UnidentifiedImageError
+from io import BytesIO
+import base64
+from ImageProcessing import read_tiff 
+import os 
+import tempfile
 import rasterio
-from flask import Flask, jsonify, request, send_from_directory, session
-import hashlib
-from PIL import Image
 from rasterio.enums import Resampling
-from ImageProcessing import read_tiff, convert_annotation_to_pixels
-from database import DB_PATH, get_connection, initialize_database
-from auth import auth, login_required
-from projects import projects
+import numpy as np
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ["FLASK_SECRET_KEY"]
-app.config["SESSION_COOKIE_HTTPONLY"] = True
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-app.register_blueprint(auth, url_prefix="/api/auth")
-app.register_blueprint(projects, url_prefix="/api/projects")
-
-IMAGE_STORAGE_PATH = Path(
-    os.environ.get(
-        "TRAINING_TOOL_IMAGE_STORAGE_PATH",
-        Path(__file__).parent / "project_images",
-    )
-)
-ANNOTATION_TYPES = {"Point": "Point", "Line": "LineString", "Polygon": "Polygon"}
+# Store the database inside GUI_backend
+DB_PATH = Path(__file__).parent / "projects.db"
 
 
-def valid_position(position):
-    return (
-        isinstance(position, list)
-        and len(position) >= 2
-        and all(
-            isinstance(coordinate, (int, float))
-            and not isinstance(coordinate, bool)
-            and math.isfinite(coordinate)
-            for coordinate in position
-        )
-    )
+def get_connection():
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
 
+@app.route("/api/upload-tiff", methods=["POST"])
+def upload_tiff():
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
 
-def valid_geometry_coordinates(geometry_type, coordinates):
-    if geometry_type == "Point":
-        return valid_position(coordinates)
-    if geometry_type == "LineString":
-        return (
-            isinstance(coordinates, list)
-            and len(coordinates) >= 2
-            and all(valid_position(position) for position in coordinates)
-        )
-    if geometry_type == "Polygon":
-        return (
-            isinstance(coordinates, list)
-            and bool(coordinates)
-            and all(
-                isinstance(ring, list)
-                and len(ring) >= 4
-                and all(valid_position(position) for position in ring)
-                and ring[0] == ring[-1]
-                for ring in coordinates
-            )
-        )
-    return False
+    file = request.files["file"]
 
-def make_image_response(
-    file_path: Path,
-    filename: str,
-    project_id: str
-) -> dict:
-    info = read_tiff(file_path)
+    if not file.filename.lower().endswith((".tif", ".tiff")):
+        return jsonify({"error": "Only TIFF files are allowed"}), 400
 
-    preview_dir = (
-        Path(__file__).resolve().parent
-        / "previews"
-        / str(uuid.UUID(project_id))
-    )
-
-    preview_dir.mkdir(parents=True, exist_ok=True)
-
-    # Generate a unique preview filename
-    file_key = f"{file_path.resolve()}:{file_path.stat().st_mtime_ns}"
-    preview_name = hashlib.sha256(
-        file_key.encode()
-    ).hexdigest() + ".png"
-
-    preview_path = preview_dir / preview_name
-
-    with rasterio.open(file_path) as image:
-        preview_width = image.width
-        preview_height = image.height
-
-        # Only generate the PNG if it does not already exist
-        if not preview_path.exists():
-
-            band_indexes = list(
-                range(1, min(image.count, 3) + 1)
-            )
-
-            channels = []
-
-            for index in band_indexes:
-                band = image.read(index, out_dtype="float32")
-
-                low, high = np.percentile(
-                    band[::10, ::10], [2, 98]
-                )
-
-                if high > low:
-                    band -= np.float32(low)
-                    band /= np.float32(high - low)
-                    band *= 255
-                    np.clip(band, 0, 255, out=band)
-                else:
-                    band.fill(0)
-
-                channels.append(band.astype(np.uint8))
-                del band
-
-            if len(channels) == 1:
-                preview = Image.fromarray(
-                    channels[0], mode="L"
-                )
-            else:
-                while len(channels) < 3:
-                    channels.append(channels[-1])
-
-                preview = Image.fromarray(
-                    np.stack(channels, axis=-1),
-                    mode="RGB"
-                )
-
-            temporary_path = preview_path.with_suffix(".tmp")
-
-            preview.save(temporary_path, format="PNG")
-            temporary_path.replace(preview_path)
-
-    return {
-        "filename": filename,
-        **info,
-        "preview": f"/api/previews/{project_id}/{preview_name}",
-        "preview_width": preview_width,
-        "preview_height": preview_height,
-    }
-
-def project_image_path(project_id: str, stored_path: str) -> Path:
-    project_folder = (IMAGE_STORAGE_PATH / str(uuid.UUID(project_id))).resolve()
-    image_path = (IMAGE_STORAGE_PATH / stored_path).resolve()
-    if image_path.parent != project_folder:
-        raise ValueError("Invalid stored image path")
-    return image_path
-
-
-def validate_annotations(value, valid_label_ids=None):
-    if not isinstance(value, list):
-        raise ValueError("annotations must be a list")
-
-    normalized = []
-    seen_ids = set()
-    for annotation in value:
-        if not isinstance(annotation, dict):
-            raise ValueError("Each annotation must be an object")
-
-        annotation_id = annotation.get("id")
-        annotation_type = annotation.get("type")
-        geometry = annotation.get("geometry")
-        projection = annotation.get("projection")
-        label_id = annotation.get("labelId")
-        if label_id is not None and (not isinstance(label_id, str) or not label_id.strip()
-            or (valid_label_ids is not None and label_id not in valid_label_ids)):
-            raise ValueError("Annotation labelId must identify a label in this project")
-        if not isinstance(annotation_id, str) or not annotation_id.strip():
-            raise ValueError("Each annotation must have an id")
-        if annotation_id in seen_ids:
-            raise ValueError("Annotation ids must be unique")
-        if annotation_type not in ANNOTATION_TYPES:
-            raise ValueError("Annotation type must be Point, Line, or Polygon")
-        if (
-            not isinstance(geometry, dict)
-            or geometry.get("type") != ANNOTATION_TYPES[annotation_type]
-            or not valid_geometry_coordinates(
-                ANNOTATION_TYPES[annotation_type], geometry.get("coordinates")
-            )
-        ):
-            raise ValueError(f"Invalid geometry for {annotation_type}")
-        if not isinstance(projection, str) or not projection.strip():
-            raise ValueError("Each annotation must include its map projection")
+    with tempfile.TemporaryDirectory() as folder:
+        file_path = os.path.join(folder, "uploaded.tif")
+        file.save(file_path)
 
         try:
-            geometry_json = json.dumps(geometry, allow_nan=False)
-        except (TypeError, ValueError) as error:
-            raise ValueError("Annotation geometry must contain valid JSON values") from error
+            # Read TIFF metadata using Rasterio
+            info = read_tiff(file_path)
 
-        seen_ids.add(annotation_id)
-        normalized.append(
-            (annotation_id, annotation_type, geometry_json, projection, label_id)
-        )
-    return normalized
+            # Generate image preview using rasterio
+            with rasterio.open(file_path) as image:
+                scale = min(1200 / image.width, 1200 / image.height, 1)
+
+                preview_width = max(1, int(image.width * scale))
+                preview_height = max(1, int(image.height * scale))
+
+                band_indexes = list(range(1, min(image.count, 3) + 1))
+
+                pixels = image.read(
+                    indexes=band_indexes,
+                    out_shape=(len(band_indexes), preview_height, preview_width),
+                    resampling=Resampling.bilinear
+                )
+
+                # Convert pixel values to a displayable 8-bit range
+                channels = []
+                for band in pixels:
+                    low, high = np.percentile(band, [2, 98])
+
+                    if high > low:
+                        band = np.clip((band - low) / (high - low) * 255, 0, 255)
+                    else:
+                        band = np.zeros_like(band)
+
+                    channels.append(band.astype(np.uint8))
+
+                if len(channels) == 1:
+                    preview = Image.fromarray(channels[0], mode="L")
+                else:
+                    while len(channels) < 3:
+                        channels.append(channels[-1])
+
+                    preview = Image.fromarray(
+                        np.stack(channels, axis=-1),
+                        mode="RGB"
+                    )
+
+                buffer = BytesIO()
+                preview.save(buffer, format="PNG")
+
+            encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+            return jsonify({
+                "filename": file.filename,
+                **info,
+                "preview": "data:image/png;base64," + encoded,
+                "preview_width": preview_width,
+                "preview_height": preview_height
+            })
+
+        except Exception as error:
+            return jsonify({"error": str(error)}), 400
 
 
-def validate_label_classes(value):
-    if not isinstance(value, list):
-        raise ValueError("labelClasses must be a list")
+# ===== START: Verification prediction CSV processing =====
+MODEL_CSV_NAME = "m_4309627_sw_14_030_20250728_pixel_predictions.csv"
+MODEL_DATA_DIR = Path(__file__).parent / "model-data"
 
-    seen_class_ids = set()
-    for label_class in value:
-        if not isinstance(label_class, dict):
-            raise ValueError("Each label class must be an object")
-        class_id = label_class.get("id")
-        if not isinstance(class_id, str) or not class_id.strip():
-            raise ValueError("Each label class must have an id")
-        if class_id in seen_class_ids:
-            raise ValueError("Label class ids must be unique")
-        if not isinstance(label_class.get("name"), str) or not label_class["name"].strip():
-            raise ValueError("Each label class must have a name")
-        subclasses = label_class.get("subclasses", [])
-        if not isinstance(subclasses, list):
-            raise ValueError("Label class subclasses must be a list")
-        seen_subclass_ids = set()
-        for subclass in subclasses:
-            if not isinstance(subclass, dict):
-                raise ValueError("Each subclass must be an object")
-            subclass_id = subclass.get("id")
-            if not isinstance(subclass_id, str) or not subclass_id.strip():
-                raise ValueError("Each subclass must have an id")
-            if subclass_id in seen_subclass_ids:
-                raise ValueError("Subclass ids must be unique within a class")
-            if not isinstance(subclass.get("name"), str) or not subclass["name"].strip():
-                raise ValueError("Each subclass must have a name")
-            seen_subclass_ids.add(subclass_id)
-        seen_class_ids.add(class_id)
+@app.route("/api/prediction-summary", methods=["GET"])
+def prediction_summary():
+    # Read the original CSV and save a small cache after the first calculation.
+    source = MODEL_DATA_DIR / MODEL_CSV_NAME
+    cache = MODEL_DATA_DIR / "prediction_summary_cache.json"
+    if not source.is_file():
+        return jsonify({"error": f"Missing model CSV: {source.name}"}), 404
 
     try:
-        return json.dumps(value, allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise ValueError("labelClasses must contain valid JSON values") from error
+        source_stat = source.stat()
+        if cache.is_file():
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            if (saved.get("source_size") == source_stat.st_size and
+                    saved.get("source_mtime_ns") == source_stat.st_mtime_ns):
+                return jsonify(saved["summary"])
+
+        counts = Counter()
+        with source.open("r", encoding="utf-8-sig", newline="") as file:
+            reader = csv.DictReader(file)
+            if not reader.fieldnames or "predicted_name" not in reader.fieldnames:
+                return jsonify({"error": "CSV has no predicted_name column"}), 400
+            for row in reader:
+                name = row["predicted_name"].strip()
+                if name:
+                    counts[name] += 1
+
+        summary = [{"name": name, "count": count} for name, count in sorted(counts.items())]
+        cache.write_text(json.dumps({
+            "source_size": source_stat.st_size,
+            "source_mtime_ns": source_stat.st_mtime_ns,
+            "summary": summary
+        }, indent=2), encoding="utf-8")
+        return jsonify(summary)
+    except (OSError, ValueError, csv.Error) as error:
+        return jsonify({"error": str(error)}), 500
+# ===== END: Verification prediction CSV processing =====
+
+def initialize_database():
+    with get_connection() as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                training_attempt INTEGER NOT NULL
+            )
+        """)
 
 
 @app.route("/")
@@ -256,373 +162,59 @@ def home():
 def test():
     return {"message": "Connected to Flask!"}
 
-@app.route("/api/projects/<project_id>/state", methods=["GET", "PUT"])
-@login_required
-def project_state(project_id):
-    try:
-        normalized_project_id = str(uuid.UUID(project_id))
-    except ValueError:
-        return jsonify({"error": "Project not found"}), 404
 
+# Retrieve saved projects
+@app.route("/api/projects", methods=["GET"])
+def get_projects():
     with get_connection() as connection:
-        project = connection.execute(
-            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
-            (normalized_project_id, session["user_id"]),
-        ).fetchone()
-        if project is None:
-            return jsonify({"error": "Project not found"}), 404
-
-        if request.method == "PUT":
-            data = request.get_json(silent=True)
-            if not isinstance(data, dict):
-                return jsonify({"error": "A JSON project state is required"}), 400
-            try:
-                label_classes_json = validate_label_classes(data.get("labelClasses"))
-                label_ids = set()
-                for label in json.loads(label_classes_json):
-                    for item in [label, *label.get("subclasses", [])]:
-                        if item["id"] in label_ids:
-                            raise ValueError("Label ids must be unique across the project")
-                        label_ids.add(item["id"])
-                annotations = validate_annotations(data.get("annotations"), label_ids)
-            except ValueError as error:
-                return jsonify({"error": str(error)}), 400
-
-            connection.execute(
-                "DELETE FROM annotations WHERE project_id = ?",
-                (normalized_project_id,),
-            )
-            connection.executemany(
-                """
-                INSERT INTO annotations
-                    (id, project_id, annotation_type, geometry_json, projection, label_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        annotation_id,
-                        normalized_project_id,
-                        annotation_type,
-                        geometry_json,
-                        projection,
-                        label_id,
-                    )
-                    for annotation_id, annotation_type, geometry_json, projection, label_id
-                    in annotations
-                ],
-            )
-            connection.execute(
-                """
-                INSERT INTO project_labels (project_id, label_classes_json)
-                VALUES (?, ?)
-                ON CONFLICT(project_id) DO UPDATE SET
-                    label_classes_json = excluded.label_classes_json
-                """,
-                (normalized_project_id, label_classes_json),
-            )
-            return jsonify({"saved": True})
-
-        annotations = connection.execute(
-            """
-            SELECT id, annotation_type, geometry_json, projection, label_id
-            FROM annotations WHERE project_id = ?
-            ORDER BY rowid
-            """,
-            (normalized_project_id,),
+        rows = connection.execute(
+            "SELECT * FROM projects"
         ).fetchall()
-        label_row = connection.execute(
-            "SELECT label_classes_json FROM project_labels WHERE project_id = ?",
-            (normalized_project_id,),
-        ).fetchone()
-        label_classes = json.loads(label_row["label_classes_json"]) if label_row else []
 
-    image = None
-    if project["image_path"]:
-        try:
-            image_path = project_image_path(
-                normalized_project_id, project["image_path"]
-            )
-            image = make_image_response(
-                image_path,
-                project["image_filename"],
-                normalized_project_id
-            )
-            image.update(json.loads(project["image_metadata_json"]))
-        except (OSError, ValueError, json.JSONDecodeError) as error:
-            app.logger.exception("Could not load stored project image")
-            return jsonify({"error": f"Could not load the saved TIFF: {error}"}), 500
-
-    return jsonify(
+    projects = [
         {
-            "image": image,
-            "annotations": [
-                {
-                    "id": row["id"],
-                    "type": row["annotation_type"],
-                    "geometry": json.loads(row["geometry_json"]),
-                    "projection": row["projection"],
-                    "labelId": row["label_id"],
-                }
-                for row in annotations
-            ],
-            "labelClasses": label_classes,
+            "id": row["id"],
+            "name": row["name"],
+            "status": row["status"],
+            "trainingAttempt": row["training_attempt"]
         }
-    )
+        for row in rows
+    ]
 
-@app.route("/api/projects/<project_id>/training-data", methods=["GET"])
-@login_required
-def get_training_data(project_id):
+    return jsonify(projects)
 
-    try:
-        normalized_project_id = str(uuid.UUID(project_id))
-    except ValueError:
-        return jsonify({"error": "Project not found"}), 404
 
-    with get_connection() as connection:
+# Create and save a project
+@app.route("/api/projects", methods=["POST"])
+def create_project():
+    data = request.get_json(silent=True) or {}
+    name = data.get("name")
 
-        project = connection.execute(
-            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
-            (normalized_project_id, session["user_id"]),
-        ).fetchone()
+    if not isinstance(name, str) or not name.strip():
+        return jsonify({"error": "Project name is required"}), 400
 
-        if project is None:
-            return jsonify({"error": "Project not found"}), 404
-
-        annotations = connection.execute(
-            """
-            SELECT id, annotation_type, geometry_json,
-                   projection, label_id
-            FROM annotations
-            WHERE project_id = ?
-            AND label_id IS NOT NULL
-            """,
-            (normalized_project_id,)
-        ).fetchall()
-
-        label_row = connection.execute(
-            """
-            SELECT label_classes_json
-            FROM project_labels
-            WHERE project_id = ?
-            """,
-            (normalized_project_id,)
-        ).fetchone()
-
-        label_classes = (
-            json.loads(label_row["label_classes_json"])
-            if label_row else []
-        )
-
-    if not project["image_path"]:
-        return jsonify({"error": "No image uploaded"}), 400
-
-    try:
-        image_path = project_image_path(
-            normalized_project_id,
-            project["image_path"]
-        )
-
-        image_info = read_tiff(image_path)
-
-        training_annotations = []
-
-        for row in annotations:
-
-            pixel_geometry = convert_annotation_to_pixels(
-                image_path,
-                json.loads(row["geometry_json"]),
-                row["projection"]
-            )
-
-            training_annotations.append({
-                "id": row["id"],
-                "labelId": row["label_id"],
-                "type": row["annotation_type"],
-                "geometry": pixel_geometry
-            })
-
-    except (OSError, ValueError) as error:
-        return jsonify({"error": str(error)}), 400
-
-    return jsonify({
-        "projectId": normalized_project_id,
-        "image": {
-            "width": image_info["width"],
-            "height": image_info["height"],
-            "bands": image_info["bands"],
-            "resolution": image_info["resolution"]
-        },
-        "coordinateSystem": {
-            "origin": "top-left",
-            "units": "pixels",
-            "x": "column",
-            "y": "row"
-        },
-        "labelClasses": label_classes,
-        "annotations": training_annotations
-    })
-
-@app.route("/api/upload-tiff", methods=["POST"])
-@login_required
-def upload_tiff():
-    project_id = request.form.get("project_id", "")
-    try:
-        normalized_project_id = str(uuid.UUID(project_id))
-    except ValueError:
-        return jsonify({"error": "A valid project_id is required"}), 400
+    project = {
+        "id": str(uuid.uuid4()),
+        "name": name.strip(),
+        "status": "Training",
+        "trainingAttempt": 1
+    }
 
     with get_connection() as connection:
-        project = connection.execute(
-            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
-            (normalized_project_id, session["user_id"]),
-        ).fetchone()
-        if project is None:
-            return jsonify({"error": "Project not found"}), 404
-        existing_annotation_count = connection.execute(
-            "SELECT COUNT(*) AS count FROM annotations WHERE project_id = ?",
-            (normalized_project_id,),
-        ).fetchone()["count"]
-
-    uploaded_file = request.files.get("file")
-    if uploaded_file is None or not uploaded_file.filename:
-        return jsonify({"error": "No file uploaded"}), 400
-    if not uploaded_file.filename.lower().endswith((".tif", ".tiff")):
-        return jsonify({"error": "Only TIFF files are allowed"}), 400
-
-    existing_image = bool(project["image_path"])
-    if existing_image and request.form.get("replace_image") != "true":
-        return jsonify(
-            {
-                "error": (
-                    "This project already has a TIFF. Confirm replacement; "
-                    "saved annotations will be cleared."
-                )
-            }
-        ), 409
-
-    IMAGE_STORAGE_PATH.mkdir(parents=True, exist_ok=True)
-    project_folder = IMAGE_STORAGE_PATH / str(uuid.UUID(normalized_project_id))
-    project_folder.mkdir(parents=True, exist_ok=True)
-    image_filename = f"{uuid.uuid4()}.tif"
-    stored_relative_path = f"{project_folder.name}/{image_filename}"
-    persisted_path = IMAGE_STORAGE_PATH / stored_relative_path
-    temporary_path = None
-    metadata = None
-
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=project_folder, suffix=".tif", delete=False
-        ) as temporary_file:
-            temporary_path = Path(temporary_file.name)
-        uploaded_file.save(temporary_path)
-        image_data = make_image_response(
-            temporary_path,
-            uploaded_file.filename,
-            normalized_project_id
-        )
-        metadata = {
-            key: value
-            for key, value in image_data.items()
-            if key not in {"filename", "preview", "preview_width", "preview_height"}
-        }
-        os.replace(temporary_path, persisted_path)
-        temporary_path = None
-
-        with get_connection() as connection:
-            result = connection.execute(
-                """
-                UPDATE projects
-                SET image_path = ?, image_filename = ?, image_metadata_json = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (
-                    stored_relative_path,
-                    uploaded_file.filename,
-                    json.dumps(metadata),
-                    normalized_project_id,
-                    session["user_id"],
-                ),
-            )
-
-            if result.rowcount != 1:
-                raise ValueError("Project not found or access denied")
-            if existing_image:
-                connection.execute(
-                    "DELETE FROM annotations WHERE project_id = ?",
-                    (normalized_project_id,),
-                )
-    except (
-        OSError,
-        ValueError,
-        TypeError,
-        sqlite3.Error,
-        rasterio.errors.RasterioError,
-    ) as error:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-        persisted_path.unlink(missing_ok=True)
-        app.logger.exception("Could not save uploaded TIFF")
-        return jsonify({"error": f"Could not save TIFF: {error}"}), 400
-
-    cleanup_warning = None
-    if existing_image:
-        try:
-            old_path = project_image_path(
-                normalized_project_id, project["image_path"]
-            )
-            if old_path != persisted_path:
-                old_path.unlink(missing_ok=True)
-        except (OSError, ValueError) as error:
-            app.logger.exception("Could not remove the previous project TIFF")
-            cleanup_warning = f"Previous TIFF could not be removed: {error}"
-
-    image_data["annotations_cleared"] = bool(
-        existing_image and existing_annotation_count
-    )
-    if cleanup_warning:
-        image_data["warning"] = cleanup_warning
-    return jsonify(image_data), 201
-
-
-@app.route(
-    "/api/previews/<project_id>/<filename>",
-    methods=["GET"]
-)
-@login_required
-def serve_preview(project_id, filename):
-
-    try:
-        normalized_project_id = str(uuid.UUID(project_id))
-    except ValueError:
-        return jsonify({"error": "Project not found"}), 404
-
-    with get_connection() as connection:
-        project = connection.execute(
+        connection.execute(
             """
-            SELECT id FROM projects
-            WHERE id = ? AND user_id = ?
+            INSERT INTO projects (id, name, status, training_attempt)
+            VALUES (?, ?, ?, ?)
             """,
-            (normalized_project_id, session["user_id"]),
-        ).fetchone()
+            (
+                project["id"],
+                project["name"],
+                project["status"],
+                project["trainingAttempt"]
+            )
+        )
 
-    if project is None:
-        return jsonify({"error": "Project not found"}), 404
-
-    preview_dir = (
-        Path(__file__).resolve().parent
-        / "previews"
-        / normalized_project_id
-    )
-
-    response = send_from_directory(
-        preview_dir,
-        filename,
-        mimetype="image/png"
-    )
-
-    response.headers["Cache-Control"] = "private, no-store"
-
-    return response
+    return jsonify(project), 201
 
 initialize_database()
 

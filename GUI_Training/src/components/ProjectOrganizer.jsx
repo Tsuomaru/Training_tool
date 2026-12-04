@@ -1,17 +1,10 @@
 
 import { useState } from 'react'
 
-function ProjectOrganizer({
-  projects,
-  onCreateProject,
-  onOpenProject,
-  user,
-  onLogout
-}) {
+function ProjectOrganizer({ projects, onCreateProject, onOpenProject }) {
   const [showForm, setShowForm] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [search, setSearch] = useState('')
-  const [showProfile, setShowProfile] = useState(false)
 
   function handleCreate() {
     if (projectName.trim() === '') {
@@ -36,51 +29,13 @@ function ProjectOrganizer({
         <button onClick={() => setShowForm(true)}>
           New Project
         </button>
-
         <button>Open Project</button>
         <button>Import Project</button>
       </aside>
 
       <main className="organizer-main">
-
-        {/* Organizer header */}
-        <div className="organizer-header">
-          <h1>Image-based Learning Tool</h1>
-
-          {/* User profile */}
-          <div className="profile-container">
-            <button
-              className="profile-button"
-              onClick={() => setShowProfile(!showProfile)}
-            >
-              <span className="profile-avatar">
-                {user?.username?.charAt(0).toUpperCase() || '?'}
-              </span>
-
-              <span>
-                {user?.username || 'Log In'}
-              </span>
-
-              <span>▾</span>
-            </button>
-
-            {showProfile && (
-              <div className="profile-dropdown">
-                <strong>
-                  {user?.username || 'Log In'}
-                </strong>
-
-                <p>Personal Workspace</p>
-
-                <hr />
-
-                <button onClick={onLogout}>
-                  Log out
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+        <h1>Image-based Learning Tool</h1>
+      
 
         <input
           type="text"
@@ -101,19 +56,18 @@ function ProjectOrganizer({
             />
 
             <button onClick={handleCreate}>Create</button>
-            <button onClick={() => setShowForm(false)}>
-              Cancel
-            </button>
+            <button onClick={() => setShowForm(false)}>Cancel</button>
           </div>
         )}
 
         <div className="project-list-header">
-          <strong>Projects</strong>
-          <strong>Status</strong>
+        <strong>Projects</strong>
+        <strong>Status</strong>
         </div>
 
         <div className="project-list">
           {filteredProjects.map(project => (
+            
             <div
               className="project-item"
               key={project.id}

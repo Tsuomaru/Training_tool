@@ -2,7 +2,51 @@
 import BandPanel from './BandPanel'
 import LabelPanel from './LabelPanel'
 import MapComponent from './MapComponent'
+import HighlighterPanel, {
+  DEFAULT_HIGHLIGHT_LAYERS,
+  DEFAULT_HIGHLIGHT_SIZE
+} from './HighlighterPanel'
 import { useEffect, useRef, useState } from 'react'
+
+// ===== START: Analysis CSV processing =====
+// Read the small confusion matrix provided by the ML team
+function parseConfusionMatrix(csvText) {
+  const rows = csvText.trim().split(/\r?\n/).map(line => line.split(',').map(value => value.trim()))
+  const names = rows[0].slice(1).map(name => name.replace(/^pred_/, ''))
+  const values = rows.slice(1).map(row => row.slice(1).map(Number))
+
+  if (!names.length || values.length !== names.length ||
+      values.some(row => row.length !== names.length || row.some(value => !Number.isFinite(value) || value < 0))) {
+    throw new Error('Invalid confusion matrix data')
+  }
+
+  const total = values.flat().reduce((sum, value) => sum + value, 0)
+  const correct = values.reduce((sum, row, index) => sum + row[index], 0)
+  const classes = names.map((name, index) => {
+    const truePositive = values[index][index]
+    const actualTotal = values[index].reduce((sum, value) => sum + value, 0)
+    const predictedTotal = values.reduce((sum, row) => sum + row[index], 0)
+    const precision = predictedTotal ? truePositive / predictedTotal : 0
+    const recall = actualTotal ? truePositive / actualTotal : 0
+    const f1 = precision + recall ? 2 * precision * recall / (precision + recall) : 0
+    return { name, precision, recall, f1 }
+  })
+
+  return { names, values, classes, total, correct, incorrect: total - correct,
+    accuracy: total ? correct / total : 0,
+    macroF1: classes.reduce((sum, item) => sum + item.f1, 0) / classes.length }
+}
+
+function formatPercent(value) {
+  return `${(value * 100).toFixed(2)}%`
+}
+
+// ===== END: Analysis CSV processing =====
+
+function defaultBandSelection(bandCount) {
+  const count = Number(bandCount) || 1
+  return { r: Math.min(3, count), g: Math.min(2, count), b: 1 }
+}
 
 function TrainingWorkspace({
   project,
@@ -14,142 +58,104 @@ function TrainingWorkspace({
   onBackToTraining
 }) {
   const [imageData, setImageData] = useState(null)
+  const [modelMetrics, setModelMetrics] = useState(null)
+  const [modelMetricsError, setModelMetricsError] = useState('')
+  // ===== START: Verification prediction summary =====
+  const [predictionSummary, setPredictionSummary] = useState(null)
+  const [predictionSummaryError, setPredictionSummaryError] = useState('')
+  // ===== END: Verification prediction summary =====
   const [uploading, setUploading] = useState(false)
   const [activeTool, setActiveTool] = useState(null)
   const [hueInverted, setHueInverted] = useState(false)
   const [edgeDetected, setEdgeDetected] = useState(false)
+  const [bandSelection, setBandSelection] = useState(defaultBandSelection(1))
+  const [bandStrengths, setBandStrengths] = useState( {r:0,g:0,b:0} )
   const [labelClasses, setLabelClasses] = useState([])
-  const [selectedLabelId, setSelectedLabelId] = useState(null)
-  useEffect(() => { setSelectedLabelId(null) }, [project?.id])
-  const [annotations, setAnnotations] = useState([])
-  const [selectedAnnotationId, setSelectedAnnotationId] = useState(null)
-  const [projectLoaded, setProjectLoaded] = useState(false)
-  const [projectLoadError, setProjectLoadError] = useState('')
-  const [saveStatus, setSaveStatus] = useState('loading')
-  const [projectActionError, setProjectActionError] = useState('')
-  const saveQueueRef = useRef(Promise.resolve())
-  const saveSequenceRef = useRef(0)
-  const skipNextSaveRef = useRef(false)
+  const [highlightLayers, setHighlightLayers] = useState(DEFAULT_HIGHLIGHT_LAYERS)
+  const [activeHighlightId, setActiveHighlightId] = useState(DEFAULT_HIGHLIGHT_LAYERS[0].id)
+  const [highlightSize, setHighlightSize] = useState(DEFAULT_HIGHLIGHT_SIZE)
 
   const mapRef = useRef(null)
 
-  function deleteAnnotation(id) {
-    if (!projectLoaded || !window.confirm('Delete this annotation permanently?')) return
-    setAnnotations(previous => previous.filter(a => a.id !== id))
-    setSelectedAnnotationId(previous => previous === id ? null : previous)
-  }
-
-  function deleteLabel(classId, subclassId = null) {
-    if (!projectLoaded) return
-    const parent = labelClasses.find(c => c.id === classId)
-    if (!parent) return
-    const target = subclassId === null ? parent : parent.subclasses.find(c => c.id === subclassId)
-    if (!target) return
-    const ids = new Set(subclassId === null
-      ? [classId, ...parent.subclasses.map(c => c.id)] : [subclassId])
-    const count = annotations.filter(a => ids.has(a.labelId)).length
-    if (!window.confirm(`Delete ${target.name} and ${count} associated annotation(s) permanently?`)) return
-    setActiveTool(null)
-    setSelectedLabelId(previous => ids.has(previous) ? null : previous)
-    setSelectedAnnotationId(previous => annotations.some(a => a.id === previous && ids.has(a.labelId)) ? null : previous)
-    setAnnotations(previous => previous.filter(a => !ids.has(a.labelId)))
-    setLabelClasses(previous => subclassId === null
-      ? previous.filter(c => c.id !== classId)
-      : previous.map(c => c.id === classId
-        ? { ...c, subclasses: c.subclasses.filter(sub => sub.id !== subclassId) } : c))
+  function updateHighlightLayer(id, changes) {
+    setHighlightLayers(current =>
+      current.map(layer => (layer.id === id ? { ...layer, ...changes } : layer))
+    )
   }
 
   const isAnalysisPage = page === 'analysis'
   const isVerificationPage = page === 'verification'
 
+  // ===== START: Load Analysis CSV =====
   useEffect(() => {
-    // Reset the map interaction when moving between project screens.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (!isAnalysisPage) return undefined
+
+    let cancelled = false
+    // This file belongs to the model results for m_4309627_sw_14_030_20250728
+    fetch('/model-data/m_4309627_sw_14_030_20250728_confusion_matrix.csv')
+      .then(response => {
+        if (!response.ok) throw new Error('Could not load the confusion matrix CSV')
+        return response.text()
+      })
+      .then(csv => {
+        if (!cancelled) {
+          setModelMetrics(parseConfusionMatrix(csv))
+          setModelMetricsError('')
+        }
+      })
+      .catch(error => {
+        if (!cancelled) setModelMetricsError(error.message)
+      })
+
+    return () => { cancelled = true }
+  }, [isAnalysisPage])
+  // ===== END: Load Analysis CSV =====
+
+  // ===== START: Load Verification prediction summary =====
+  useEffect(() => {
+    if (!isVerificationPage || !imageData) return undefined
+
+    let cancelled = false
+    fetch('/api/prediction-summary')
+      .then(async response => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || 'Could not load model predictions')
+        return data
+      })
+      .then(summary => {
+        if (!Array.isArray(summary) || !summary.length ||
+            summary.some(item => !item.name || !Number.isFinite(item.count))) {
+          throw new Error('Invalid prediction summary')
+        }
+        if (!cancelled) {
+          setPredictionSummary(summary)
+          setPredictionSummaryError('')
+        }
+      })
+      .catch(error => {
+        if (!cancelled) {
+          setPredictionSummary(null)
+          setPredictionSummaryError(error.message)
+        }
+      })
+
+    return () => { cancelled = true }
+  }, [isVerificationPage, imageData])
+  // ===== END: Load Verification prediction summary =====
+
+
+  useEffect(() => {
+    // Do not carry an active drawing interaction between screens.
     setActiveTool(null)
   }, [page])
-
-  useEffect(() => {
-    let cancelled = false
-
-    async function loadProjectState() {
-      try {
-        const response = await fetch(`/api/projects/${project.id}/state`)
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not load project data')
-        if (cancelled) return
-
-        skipNextSaveRef.current = true
-        setImageData(data.image)
-        setAnnotations(data.annotations)
-        setLabelClasses(data.labelClasses)
-        setProjectLoaded(true)
-        setSaveStatus('saved')
-      } catch (error) {
-        if (cancelled) return
-        setProjectLoadError(error.message)
-        setSaveStatus('error')
-      }
-    }
-
-    loadProjectState()
-    return () => {
-      cancelled = true
-    }
-  }, [project.id])
-
-  useEffect(() => {
-    if (!projectLoaded) return
-    if (skipNextSaveRef.current) {
-      skipNextSaveRef.current = false
-      return
-    }
-
-    const sequence = ++saveSequenceRef.current
-    setSaveStatus('saving')
-    const timer = window.setTimeout(() => {
-      const save = saveQueueRef.current.catch(() => {}).then(async () => {
-        const response = await fetch(`/api/projects/${project.id}/state`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ annotations, labelClasses })
-        })
-        const result = await response.json()
-        if (!response.ok) throw new Error(result.error || 'Could not save project data')
-      })
-      saveQueueRef.current = save
-      save.then(() => {
-        if (sequence === saveSequenceRef.current) {
-          setSaveStatus('saved')
-          setProjectActionError('')
-        }
-      }).catch(error => {
-        if (sequence === saveSequenceRef.current) {
-          setSaveStatus('error')
-          setProjectActionError(error.message)
-        }
-      })
-    }, 350)
-
-    return () => window.clearTimeout(timer)
-  }, [annotations, labelClasses, project.id, projectLoaded])
 
   async function handleImageUpload(event) {
     const file = event.target.files[0]
     if (!file) return
 
-    if (imageData && !window.confirm(
-      'Replacing this TIFF will clear annotations because their coordinates belong to the current image. Continue?'
-    )) {
-      event.target.value = ''
-      return
-    }
-
     const formData = new FormData()
     formData.append('file', file)
-    formData.append('project_id', project.id)
-    if (imageData) formData.append('replace_image', 'true')
     setUploading(true)
-    setProjectActionError('')
 
     try {
       const response = await fetch('/api/upload-tiff', {
@@ -159,45 +165,38 @@ function TrainingWorkspace({
 
       const data = await response.json()
 
-      if (!response.ok) {
-        throw new Error(data.error || 'Upload failed')
-      }
+      if (!response.ok) throw new Error(data.error || 'Upload failed')
+      setImageData({ ...data, file: file }) // append reference to the file itself (should maybe add a url if it's being stored on the backend)
+      setBandSelection(defaultBandSelection(data.bands))
 
-      setImageData(data)
-      setAnnotations([])
-      setSelectedAnnotationId(null)
+      
       setHueInverted(false)
       setEdgeDetected(false)
       setActiveTool(null)
     } catch (error) {
-      setProjectActionError(error.message)
+      alert(error.message)
     } finally {
       setUploading(false)
       event.target.value = ''
     }
   }
 
-  const selectedAnnotation = annotations.find(
-    annotation => annotation.id === selectedAnnotationId
-  )
+  function toggleHue() {
+    setHueInverted(current => !current)
+  }
 
-  async function handleTrain() {
-    try {
-      const response = await fetch(
-        `/api/projects/${project.id}/training-data`
-      )
+  function toggleEdgeDetection() {
+    setEdgeDetected(current => !current)
+  }
 
-      const data = await response.json()
+  // channel is 'r', 'g' or 'b'; bandNumber is 1-based
+  function changeBand(channel, bandNumber) {
+    setBandSelection(current => ({ ...current, [channel]: bandNumber }))
+  }
 
-      if (!response.ok) {
-        throw new Error(data.error || "Could not retrieve training data")
-      }
-
-      console.log("Training data:", data)
-
-    } catch (error) {
-      console.error("Training error:", error)
-    }
+  function changeBandStrengths(channel, strength) {
+    setBandStrengths(current => ({ ...current, [channel]: strength }))
+    // console.log("Strengths:",bandStrengths)
   }
 
   return (
@@ -207,10 +206,6 @@ function TrainingWorkspace({
           {project.name}
           {isVerificationPage ? ' — Verification' : isAnalysisPage ? ' — Analysis' : ''}
         </h2>
-       
-        <span className={`save-status save-status-${saveStatus}`} role="status">
-          {saveStatus === 'saved' ? 'All changes saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save/load error' : 'Loading project…'}
-        </span>
 
         {isVerificationPage ? (
           <button onClick={onBackToTraining}>
@@ -229,33 +224,21 @@ function TrainingWorkspace({
 
       {!isAnalysisPage && (
         <div className="workspace-toolbar">
-          
           <label className="import-button">
             Import TIFF
             <input
               type="file"
               accept=".tif,.tiff"
               onChange={handleImageUpload}
-              disabled={!projectLoaded || uploading}
               style={{ display: 'none' }}
             />
           </label>
 
-          {isVerificationPage ? (
-            <button
-              className={hueInverted ? 'tool-active' : ''}
-              onClick={() => setHueInverted(current => !current)}
-              disabled={!imageData}
-              aria-pressed={hueInverted}
-              title="Rotate the image hue by 180 degrees"
-            >
-              Color
-            </button>
-          ) : (
+          {!isVerificationPage && (
             <button
               className={activeTool === 'Point' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Point' ? null : 'Point')}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData}
               aria-pressed={activeTool === 'Point'}
             >
               Point
@@ -266,7 +249,7 @@ function TrainingWorkspace({
             <button
               className={edgeDetected ? 'tool-active' : ''}
               onClick={() => setEdgeDetected(current => !current)}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData}
               aria-pressed={edgeDetected}
               title="Toggle Sobel edge detection on the image"
             >
@@ -276,47 +259,52 @@ function TrainingWorkspace({
             <button
               className={activeTool === 'Line' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Line' ? null : 'Line')}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData}
               aria-pressed={activeTool === 'Line'}
             >
               Line
             </button>
           )}
 
-          <button
-            className={activeTool === 'Polygon' ? 'tool-active' : ''}
-            onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
-            disabled={!imageData || !projectLoaded}
-            aria-pressed={activeTool === 'Polygon'}
-          >
-            Polygon
-          </button>
+          {!isVerificationPage && (
+            <button
+              className={activeTool === 'Polygon' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
+              disabled={!imageData}
+              aria-pressed={activeTool === 'Polygon'}
+            >
+              Polygon
+            </button>
+          )}
 
           {isVerificationPage && (
             <button
               className={activeTool === 'Highlighter' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Highlighter' ? null : 'Highlighter')}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData}
               aria-pressed={activeTool === 'Highlighter'}
             >
               Highlighter
             </button>
+        
+          )}
+          {isVerificationPage && (
+            <button
+              className={activeTool === 'Eraser' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Eraser' ? null : 'Eraser')}
+              disabled={!imageData}
+              aria-pressed={activeTool === 'Eraser'}
+            >
+              Highlight Eraser
+            </button>
           )}
 
-          <button onClick={() => mapRef.current?.undo()} disabled={!imageData || !projectLoaded}>
+          <button onClick={() => mapRef.current?.undo()} disabled={!imageData}>
             Undo
           </button>
 
-          <button onClick={() => mapRef.current?.redo()} disabled={!imageData || !projectLoaded}>
+          <button onClick={() => mapRef.current?.redo()} disabled={!imageData}>
             Redo
-          </button>
-
-          <button
-            className="train-button"
-            onClick={handleTrain}
-            disabled={!projectLoaded || !imageData || annotations.length === 0}
-          >
-            Train Model
           </button>
 
           {isVerificationPage ? (
@@ -336,25 +324,30 @@ function TrainingWorkspace({
         </div>
       )}
 
-      {projectLoadError && <p className="project-error" role="alert">{projectLoadError}</p>}
-      {projectActionError && <p className="project-error" role="alert">{projectActionError}</p>}
-
       {isAnalysisPage ? (
         <main className="analysis-page">
+          {/* ===== START: Analysis page display ===== */}
           <h2>Project Analysis</h2>
           <p className="analysis-intro">
             Review prediction metrics and performance for each label class.
           </p>
+          <p className="analysis-intro" style={{ fontSize: '12px' }}>
+            Model results: m_4309627_sw_14_030_20250728 (confusion matrix CSV)
+          </p>
+          {modelMetricsError && <p role="alert">{modelMetricsError}</p>}
 
           <div className="analysis-grid">
             <section className="analysis-card analysis-card-wide">
               <h3>Overall performance</h3>
               <div className="metric-grid">
-                <div className="metric-tile"><span>Overall accuracy</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Correct predictions</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Incorrect predictions</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Macro F1 score</span><strong>NA</strong></div>
+                <div className="metric-tile"><span>Overall accuracy</span><strong>{modelMetrics ? formatPercent(modelMetrics.accuracy) : 'NA'}</strong></div>
+                <div className="metric-tile"><span>Correct predictions</span><strong>{modelMetrics ? modelMetrics.correct.toLocaleString() : 'NA'}</strong></div>
+                <div className="metric-tile"><span>Incorrect predictions</span><strong>{modelMetrics ? modelMetrics.incorrect.toLocaleString() : 'NA'}</strong></div>
+                <div className="metric-tile"><span>Macro F1 score</span><strong>{modelMetrics ? formatPercent(modelMetrics.macroF1) : 'NA'}</strong></div>
               </div>
+              <p style={{ fontSize: '12px', color: '#666', marginTop: '10px' }}>
+                Metrics calculated from the {modelMetrics ? modelMetrics.total.toLocaleString() : '—'} entries in the supplied confusion matrix, not all pixel predictions.
+              </p>
             </section>
 
             <section className="analysis-card analysis-card-wide">
@@ -363,15 +356,20 @@ function TrainingWorkspace({
                   <h3>Class performance</h3>
                   <p>Precision, recall, and F1 score for each label class.</p>
                 </div>
-                <span className="analysis-count">{labelClasses.length} {labelClasses.length === 1 ? 'class' : 'classes'}</span>
+                <span className="analysis-count">{modelMetrics?.classes.length || 0} classes</span>
               </div>
               <div className="analysis-table-wrap">
                 <table className="analysis-table">
                   <thead><tr><th scope="col">Class</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">F1 score</th></tr></thead>
                   <tbody>
-                    {labelClasses.length ? labelClasses.map(labelClass => (
-                      <tr key={labelClass.id}><th scope="row">{labelClass.name}</th><td>NA</td><td>NA</td><td>NA</td></tr>
-                    )) : <tr><td className="analysis-empty-row" colSpan="4">Add label classes in the project or verification page to see them here.</td></tr>}
+                    {modelMetrics ? modelMetrics.classes.map(item => (
+                      <tr key={item.name}>
+                        <th scope="row">{item.name}</th>
+                        <td>{formatPercent(item.precision)}</td>
+                        <td>{formatPercent(item.recall)}</td>
+                        <td>{formatPercent(item.f1)}</td>
+                      </tr>
+                    )) : <tr><td className="analysis-empty-row" colSpan="4">No model results loaded.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -384,80 +382,82 @@ function TrainingWorkspace({
                   <p>Rows show actual classes; columns show predicted classes.</p>
                 </div>
               </div>
-              {labelClasses.length ? (
+              {modelMetrics ? (
                 <div className="confusion-matrix-wrap">
                   <table className="confusion-matrix">
-                    <thead><tr><th className="matrix-corner" scope="col">Actual / Predicted</th>{labelClasses.map(labelClass => <th key={labelClass.id} scope="col">{labelClass.name}</th>)}</tr></thead>
-                    <tbody>{labelClasses.map(actualClass => (
-                      <tr key={actualClass.id}>
-                        <th scope="row">{actualClass.name}</th>
-                        {labelClasses.map(predictedClass => <td key={predictedClass.id} aria-label={`${actualClass.name} predicted as ${predictedClass.name}`}>—</td>)}
+                    <thead><tr><th className="matrix-corner" scope="col">Actual / Predicted</th>{modelMetrics.names.map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
+                    <tbody>{modelMetrics.names.map((actualName, rowIndex) => (
+                      <tr key={actualName}>
+                        <th scope="row">{actualName}</th>
+                        {modelMetrics.names.map((predictedName, colIndex) => (
+                          <td key={predictedName} aria-label={`${actualName} predicted as ${predictedName}`}>
+                            {modelMetrics.values[rowIndex][colIndex].toLocaleString()}
+                          </td>
+                        ))}
                       </tr>
                     ))}</tbody>
                   </table>
                 </div>
-              ) : <p className="analysis-empty-note">Add label classes to create the confusion matrix axes.</p>}
+              ) : <p className="analysis-empty-note">No confusion matrix loaded.</p>}
             </section>
           </div>
+          {/* ===== END: Analysis page display ===== */}
         </main>
       ) : (
         <>
           <div className="workspace-content">
             <aside className="workspace-left">
-              <LabelPanel classes={labelClasses} setClasses={setLabelClasses} disabled={!projectLoaded}
-                selectedLabelId={selectedLabelId} setSelectedLabelId={setSelectedLabelId}
-                annotations={annotations} selectedAnnotationId={selectedAnnotationId}
-                setSelectedAnnotationId={setSelectedAnnotationId}
-                onDeleteLabel={deleteLabel} onDeleteAnnotation={deleteAnnotation} />
-              {!selectedLabelId && <p>Select a label before drawing.</p>}
+              {!isVerificationPage && <LabelPanel classes={labelClasses} setClasses={setLabelClasses} />}
 
               <section className="image-info">
                 <h3>Image Information</h3>
 
                 {imageData ? (
-                  <dl className="image-info-list">
-                    <div className="image-info-file">
-                      <dt>File</dt>
-                      <dd title={imageData.filename}>{imageData.filename}</dd>
+                  <div style={{ display: 'grid', gap: '10px' }}>
+                    <div style={{ background: '#fff', border: '1px solid #e2e2e2', borderRadius: '6px', padding: '10px', minWidth: 0 }}>
+                      <div style={{ color: '#666', fontSize: '11px', marginBottom: '5px' }}>Current image</div>
+                      <div title={imageData.filename} style={{ fontSize: '12px', fontWeight: 600, overflowWrap: 'anywhere' }}>
+                        {imageData.filename}
+                      </div>
                     </div>
 
-                    <div>
-                      <dt>Dimensions</dt>
-                      <dd>{imageData.width} × {imageData.height} px</dd>
-                    </div>
+                    <dl style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '7px', margin: 0 }}>
+                      {[
+                        ['Dimensions', `${Number(imageData.width).toLocaleString()} × ${Number(imageData.height).toLocaleString()} px`],
+                        ['Bands', imageData.bands],
+                        ['Resolution', imageData.resolution?.join(' × ') || '—'],
+                        ['Projection', imageData.crs || '—']
+                      ].map(([label, value]) => (
+                        <div key={label} style={{ background: '#fff', border: '1px solid #e2e2e2', borderRadius: '6px', padding: '8px', minWidth: 0 }}>
+                          <dt style={{ color: '#666', fontSize: '11px', marginBottom: '4px' }}>{label}</dt>
+                          <dd style={{ margin: 0, fontSize: '12px', fontWeight: 600, overflowWrap: 'anywhere' }}>{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
 
-                    <div>
-                      <dt>Bands</dt>
-                      <dd>{imageData.bands}</dd>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '12px' }}>
+                      <span style={{ color: '#666' }}>Data type</span>
+                      <span style={{ textAlign: 'right', overflowWrap: 'anywhere' }}>
+                        {[...new Set(imageData.data_type || [])].join(', ') || '—'}
+                      </span>
                     </div>
-
-                    <div>
-                      <dt>Data type</dt>
-                      <dd>{imageData.data_type?.join(', ') || '—'}</dd>
-                    </div>
-
-                    <div>
-                      <dt>Resolution</dt>
-                      <dd>{imageData.resolution?.join(' × ') || '—'}</dd>
-                    </div>
-
-                    <div>
-                      <dt>CRS</dt>
-                      <dd title={imageData.crs}>{imageData.crs || '—'}</dd>
-                    </div>
-                  </dl>
+                  </div>
                 ) : (
                   <p className="image-info-empty">No image loaded</p>
                 )}
               </section>
 
-              <BandPanel imageData={imageData} />
+              <BandPanel
+                imageData={imageData}
+                bandSelection={bandSelection}
+                onBandChange={changeBand}
+                bandStrengths={bandStrengths}
+                onStrengthChange={changeBandStrengths}
+              />
             </aside>
 
-            <main className="workspace-viewer">
-              {!projectLoaded ? (
-                <p>{projectLoadError ? 'Project data could not be loaded.' : 'Loading project data...'}</p>
-              ) : uploading ? (
+            <main className="workspace-viewer" style={{ position: 'relative' }}>
+              {uploading ? (
                 <p>Loading TIFF image...</p>
               ) : imageData ? (
                 <MapComponent
@@ -466,57 +466,71 @@ function TrainingWorkspace({
                   hueInverted={isVerificationPage && hueInverted}
                   edgeDetected={isVerificationPage && edgeDetected}
                   activeTool={activeTool}
-                  selectedLabelId={selectedLabelId}
-                  labelClasses={labelClasses}
-                  annotations={annotations}
-                  onAnnotationsChange={setAnnotations}
-                  selectedAnnotationId={selectedAnnotationId}
-                  onSelectedAnnotationChange={setSelectedAnnotationId}
+                  bandSelection={bandSelection}
+                  bandStrengths={bandStrengths}
+                  highlightLayers={highlightLayers}
+                  activeHighlightId={activeHighlightId}
+                  highlightSize={highlightSize}
                 />
               ) : (
                 <p>No TIFF image imported</p>
               )}
+              {imageData && !uploading && activeTool === 'Highlighter' && (
+                <HighlighterPanel
+                  layers={highlightLayers}
+                  activeId={activeHighlightId}
+                  size={highlightSize}
+                  onSelectLayer={setActiveHighlightId}
+                  onChangeLayer={updateHighlightLayer}
+                  onChangeSize={setHighlightSize}
+                />
+              )}
             </main>
 
             <aside className="workspace-right">
-              <h3>Selected Annotation</h3>
-              {selectedAnnotation ? (
-                <>
-                  <p>Type: {selectedAnnotation.type}</p>
-                  {selectedAnnotation.type === 'Point' ? (
-                    <>
-                      <p>X: {selectedAnnotation.geometry.coordinates[0]}</p>
-                      <p>Y: {selectedAnnotation.geometry.coordinates[1]}</p>
-                    </>
-                  ) : (
-                    <pre className="annotation-coordinates">
-                      {JSON.stringify(selectedAnnotation.geometry.coordinates, null, 2)}
-                    </pre>
-                  )}
-                </>
-              ) : (
-                <p>Select a point, line, or polygon to see its details.</p>
-              )}
+              <h3>Selected Point</h3>
+              <p>X: —</p>
+              <p>Y: —</p>
 
-              <h3>Annotations</h3>
-              {annotations.length ? (
-                <ul className="annotation-list">
-                  {annotations.map(annotation => (
-                    <li key={annotation.id}>
-                      <button
-                        type="button"
-                        className={annotation.id === selectedAnnotationId ? 'annotation-selected' : ''}
-                        aria-pressed={annotation.id === selectedAnnotationId}
-                        onClick={() => setSelectedAnnotationId(annotation.id)}
-                      >
-                        {annotation.type} {annotation.id.slice(0, 8)}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p>No annotations created</p>
+              <h3>Labeled Points</h3>
+              <p>No labels created</p>
+
+              {/* ===== START: Verification prediction summary display ===== */}
+              {isVerificationPage && imageData && (
+                <section className="image-info" style={{ marginTop: '16px' }}>
+                  <h3>Model Predictions</h3>
+                  <p style={{ fontSize: '12px', overflowWrap: 'anywhere' }}>
+                    Model: m_4309627_sw_14_030_20250728
+                  </p>
+                  {predictionSummaryError && <p role="alert">{predictionSummaryError}</p>}
+                  {predictionSummary ? (
+                    <>
+                      <p style={{ fontSize: '12px' }}>
+                        Total predicted pixels: <strong>{predictionSummary.reduce((sum, item) => sum + item.count, 0).toLocaleString()}</strong>
+                      </p>
+                      {predictionSummary.map(item => {
+                        const total = predictionSummary.reduce((sum, row) => sum + row.count, 0)
+                        return (
+                          <div key={item.name} style={{ marginBottom: '12px', fontSize: '12px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px' }}>
+                              <strong>{item.name}</strong>
+                              <span>{total ? formatPercent(item.count / total) : '0.00%'}</span>
+                            </div>
+                            <div style={{ height: '7px', background: '#e5e7eb', borderRadius: '4px', margin: '5px 0' }}>
+                              <div style={{ width: `${total ? item.count / total * 100 : 0}%`, height: '100%', background: '#6488ac', borderRadius: '4px' }} />
+                            </div>
+                            <span>{item.count.toLocaleString()} predictions</span>
+                          </div>
+                        )
+                      })}
+                      <p style={{ fontSize: '11px', color: '#666' }}>
+                        Counts from the supplied model prediction CSV. 
+                      </p>
+                    </>
+                  ) : !predictionSummaryError ? <p>Loading predictions...</p> : null}
+                </section>
               )}
+              {/* ===== END: Verification prediction summary display ===== */}
             </aside>
           </div>
 
@@ -535,10 +549,6 @@ function TrainingWorkspace({
               {isVerificationPage && hueInverted && Number(imageData?.bands) < 3
                 ? 'Grayscale image: tonal inversion (no hue channel)'
                 : (imageData?.crs || 'No projection')}
-            </span>
-
-            <span aria-live="polite">
-              {saveStatus === 'saved' ? 'Saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save error' : 'Loading…'}
             </span>
           </footer>
         </>

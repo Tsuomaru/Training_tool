@@ -1,0 +1,4 @@
+,pred_Grass,pred_Road,pred_WaterBody
+true_Grass,20236,0,0
+true_Road,0,8644,0
+true_WaterBody,0,0,199033
