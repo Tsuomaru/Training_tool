@@ -154,8 +154,9 @@ const MapComponent = forwardRef(function MapComponent(
     // const res = fetch(imageData.url, {credentials: 'include' })
     // const blob = res.blob()
     const source = new GeoTIFF({
-      // sources: [{ url: imageData.url }],
-      sources: [{ blob: imageData.file }],
+      sources: [imageData.file
+        ? { blob: imageData.file }
+        : { url: imageData.url }],
       convertToRGB: 'auto',
       normalize: false,
       transition: 0

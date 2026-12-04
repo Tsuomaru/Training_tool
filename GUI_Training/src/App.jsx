@@ -8,17 +8,18 @@ function App() {
   const [currentProject, setCurrentProject] = useState(null);
   const [currentPage, setCurrentPage] = useState("training");
 
-  useEffect(() => {
-    async function loadProjects() {
-      try {
-        const response = await fetch("/api/projects");
-        if (!response.ok) throw new Error("Failed to load projects");
-        const savedProjects = await response.json();
-        setProjects(savedProjects);
-      } catch (error) {
-        console.error(error);
-      }
+  async function loadProjects() {
+    try {
+      const response = await fetch("/api/projects");
+      if (!response.ok) throw new Error("Failed to load projects");
+      const savedProjects = await response.json();
+      setProjects(savedProjects);
+    } catch (error) {
+      console.error(error);
     }
+  }
+
+  useEffect(() => {
     loadProjects();
   }, []);
 
@@ -58,6 +59,7 @@ function App() {
           project={currentProject}
           page={currentPage}
           onBack={() => {
+            loadProjects();
             setCurrentProject(null);
             setCurrentPage("training");
           }}

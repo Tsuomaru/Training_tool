@@ -13,6 +13,24 @@ function defaultBandSelection(bandCount) {
   return { r: Math.min(3, count), g: Math.min(2, count), b: 1 }
 }
 
+function validBandSelection(selection, bandCount) {
+  const count = Number(bandCount) || 1
+  const defaults = defaultBandSelection(count)
+  return Object.fromEntries(
+    Object.keys(defaults).map(channel => {
+      const band = Number(selection?.[channel])
+      return [channel, Number.isInteger(band) ? Math.min(Math.max(band, 1), count) : defaults[channel]]
+    })
+  )
+}
+
+function validBandStrengths(strengths) {
+  return Object.fromEntries(['r', 'g', 'b'].map(channel => {
+    const strength = Number(strengths?.[channel])
+    return [channel, Number.isFinite(strength) ? Math.min(Math.max(strength, 0), 100) : 0]
+  }))
+}
+
 function TrainingWorkspace({
   project,
   page = 'training',
@@ -37,8 +55,74 @@ function TrainingWorkspace({
   const [highlightLayers, setHighlightLayers] = useState(DEFAULT_HIGHLIGHT_LAYERS)
   const [activeHighlightId, setActiveHighlightId] = useState(DEFAULT_HIGHLIGHT_LAYERS[0].id)
   const [highlightSize, setHighlightSize] = useState(DEFAULT_HIGHLIGHT_SIZE)
+  const [mapResetKey, setMapResetKey] = useState(0)
 
   const mapRef = useRef(null)
+  const bandSettingsRef = useRef({
+    bandSelection: defaultBandSelection(1),
+    bandStrengths: { r: 0, g: 0, b: 0 }
+  })
+  const projectSettingsLoaded = useRef(false)
+  const settingsSaveTimer = useRef(null)
+
+  function scheduleBandSettingsSave(bandSelectionValue, bandStrengthsValue) {
+    const settings = {
+      bandSelection: bandSelectionValue,
+      bandStrengths: bandStrengthsValue
+    }
+    bandSettingsRef.current = settings
+    if (!projectSettingsLoaded.current) return
+
+    if (settingsSaveTimer.current) clearTimeout(settingsSaveTimer.current)
+    settingsSaveTimer.current = setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/projects/${project.id}/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(settings)
+        })
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.error || 'Failed to save band settings')
+        }
+      } catch (error) {
+        console.error(error)
+      }
+    }, 250)
+  }
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadProjectAssets() {
+      if (!project?.id) return
+      projectSettingsLoaded.current = false
+      try {
+        const response = await fetch(`/api/projects/${project.id}`)
+        if (!response.ok) throw new Error('Failed to load saved project images')
+        const savedProject = await response.json()
+        if (cancelled) return
+
+        const mainImage = savedProject.assets?.main || null
+        const selection = validBandSelection(
+          savedProject.settings?.bandSelection,
+          mainImage?.bands
+        )
+        const strengths = validBandStrengths(savedProject.settings?.bandStrengths)
+        bandSettingsRef.current = { bandSelection: selection, bandStrengths: strengths }
+        setBandSelection(selection)
+        setBandStrengths(strengths)
+        setImageData(savedProject.assets?.main || null)
+        setOverlayData(savedProject.assets?.overlay || null)
+        projectSettingsLoaded.current = true
+      } catch (error) {
+        console.error(error)
+      }
+    }
+
+    loadProjectAssets()
+    return () => { cancelled = true }
+  }, [project?.id])
 
   function updateHighlightLayer(id, changes) {
     setHighlightLayers(current =>
@@ -60,6 +144,8 @@ function TrainingWorkspace({
 
     const formData = new FormData()
     formData.append('file', file)
+    formData.append('project_id', project.id)
+    formData.append('role', 'main')
     setUploading(true)
 
     try {
@@ -72,11 +158,14 @@ function TrainingWorkspace({
 
       if (!response.ok) throw new Error(data.error || 'Upload failed')
       setImageData({ ...data, file: file }) // append reference to the file itself (should maybe add a url if it's being stored on the backend)
-      setBandSelection(defaultBandSelection(data.bands))
+      const selection = defaultBandSelection(data.bands)
+      const strengths = { r: 0, g: 0, b: 0 }
+      setBandSelection(selection)
+      setBandStrengths(strengths)
+      scheduleBandSettingsSave(selection, strengths)
 
       
       setHueInverted(false)
-      setOverlayData(null)
       setOverlayVisible(true)
       setOverlayOpacity(0.5)
       setEdgeDetected(false)
@@ -95,6 +184,8 @@ function TrainingWorkspace({
     if (!file) return
     const formData = new FormData()
     formData.append('file', file)
+    formData.append('project_id', project.id)
+    formData.append('role', 'overlay')
     setOverlayUploading(true)
     try {
       const response = await fetch('/api/upload-tiff', { method: 'POST', body: formData })
@@ -122,12 +213,38 @@ function TrainingWorkspace({
 
   // channel is 'r', 'g' or 'b'; bandNumber is 1-based
   function changeBand(channel, bandNumber) {
-    setBandSelection(current => ({ ...current, [channel]: bandNumber }))
+    const selection = { ...bandSettingsRef.current.bandSelection, [channel]: bandNumber }
+    setBandSelection(selection)
+    scheduleBandSettingsSave(selection, bandSettingsRef.current.bandStrengths)
   }
 
   function changeBandStrengths(channel, strength) {
-    setBandStrengths(current => ({ ...current, [channel]: strength }))
+    const strengths = { ...bandSettingsRef.current.bandStrengths, [channel]: strength }
+    setBandStrengths(strengths)
+    scheduleBandSettingsSave(bandSettingsRef.current.bandSelection, strengths)
     // console.log("Strengths:",bandStrengths)
+  }
+
+  function resetImageChanges() {
+    const confirmed = window.confirm(
+      'Reset band and display settings and remove all annotations and highlights? Imported images and label classes will be kept.'
+    )
+    if (!confirmed) return
+
+    const selection = defaultBandSelection(imageData?.bands)
+    const strengths = { r: 0, g: 0, b: 0 }
+    setBandSelection(selection)
+    setBandStrengths(strengths)
+    scheduleBandSettingsSave(selection, strengths)
+    setHighlightLayers(DEFAULT_HIGHLIGHT_LAYERS.map(layer => ({ ...layer })))
+    setActiveHighlightId(DEFAULT_HIGHLIGHT_LAYERS[0].id)
+    setHighlightSize(DEFAULT_HIGHLIGHT_SIZE)
+    setActiveTool(null)
+    setHueInverted(false)
+    setEdgeDetected(false)
+    setOverlayVisible(false)
+    setOverlayOpacity(0.5)
+    setMapResetKey(key => key + 1)
   }
 
   return (
@@ -249,6 +366,14 @@ function TrainingWorkspace({
 
           <button onClick={() => mapRef.current?.redo()} disabled={!imageData}>
             Redo
+          </button>
+
+          <button
+            onClick={resetImageChanges}
+            disabled={!imageData}
+            title="Restore display defaults and remove all annotations and highlights. Imported images and label classes are kept."
+          >
+            Reset Image
           </button>
 
           {isVerificationPage ? (
@@ -404,6 +529,7 @@ function TrainingWorkspace({
                 <p>Loading TIFF image...</p>
               ) : imageData ? (
                 <MapComponent
+                  key={mapResetKey}
                   ref={mapRef}
                   imageData={imageData}
                   overlayData={isVerificationPage ? overlayData : null}
