@@ -5,6 +5,7 @@ __pycache__/
 .env.*
 .vscode/
 GUI_backend/*.db
+GUI_backend/project_files/
 
 # React
 node_modules/
