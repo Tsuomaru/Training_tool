@@ -1,18 +1,20 @@
 # Run Guide
 
-python -m pip install Flask Pillow rasterio numpy
+## Start the app locally
 
-cd Training_tool/GUI_backend
+Install Python 3 and Node.js (which includes npm), then run this from the repository root:
 
-python app.py
+```bash
+# Windows
+py -3 start_local.py
 
-(OPEN NEW TERMINAL) 
+# macOS / Linux
+python3 start_local.py
+```
 
-cd Training_tool/GUI_Training
+On the first run, the script creates a `.venv`, installs the backend Python and frontend npm dependencies, generates a Flask secret key, and starts both the backend and Vite development server. Open the frontend URL printed by Vite. Press Ctrl+C to stop both services.
 
-npm install
-
-npm run dev
+The script can be run again to start the app; dependency installation is repeated to keep the environment up to date.
 
 Projects, label classes, and point/line/polygon annotations are saved automatically in
 `GUI_backend/projects.db`. Uploaded TIFF files are stored under
