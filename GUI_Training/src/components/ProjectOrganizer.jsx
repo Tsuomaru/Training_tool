@@ -1,11 +1,15 @@
 
 import { useState } from 'react'
 
+// Displays saved projects and the controls for creating or opening one.
 function ProjectOrganizer({ projects, onCreateProject, onOpenProject }) {
   const [showForm, setShowForm] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [search, setSearch] = useState('')
 
+  // Keep the visible project list limited to names matching the search field.
+
+  // Validate the entered name before asking the parent to create a project.
   function handleCreate() {
     if (projectName.trim() === '') {
       alert('Please enter a project name')
@@ -21,6 +25,7 @@ function ProjectOrganizer({ projects, onCreateProject, onOpenProject }) {
     project.name.toLowerCase().includes(search.toLowerCase())
   )
 
+  // Render the project controls, search field, and selectable project cards.
   return (
     <div className="organizer">
       <aside className="organizer-sidebar">

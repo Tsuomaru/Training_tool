@@ -1,6 +1,7 @@
 
 
 // Color channel key-value map
+// Defines the three display channels controlled by the RGB band panel.
 const CHANNELS = [
   { key: 'r', label: 'R' },
   { key: 'g', label: 'G' },
@@ -8,6 +9,7 @@ const CHANNELS = [
 ]
 
 // bandSelection: which bands are associate with what channels ex: { r: 1, g: 2, b: 3 }
+// Renders band selectors and intensity sliders; changes are sent to the parent.
 function BandPanel({ imageData, bandSelection, onBandChange, bandStrengths, onStrengthChange }) {
   return (
     <div className="band-panel">
@@ -26,12 +28,12 @@ function BandPanel({ imageData, bandSelection, onBandChange, bandStrengths, onSt
               </option>
             ))}
           </select>
-          <div class="slidecontainer">
+          <div className="slidecontainer">
             <input 
               type="range" 
               min="-100" max="100" 
               value={bandStrengths[channel.key]} 
-              class="slider"
+              className="slider"
               onChange={e => onStrengthChange(channel.key, Number(e.target.value))}>
             </input>
           </div>

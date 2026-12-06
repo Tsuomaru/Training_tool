@@ -8,11 +8,13 @@ import HighlighterPanel, {
 } from './HighlighterPanel'
 import { useEffect, useRef, useState } from 'react'
 
+// Choose default RGB band numbers while keeping them within the TIFF band count.
 function defaultBandSelection(bandCount) {
   const count = Number(bandCount) || 1
   return { r: Math.min(3, count), g: Math.min(2, count), b: 1 }
 }
 
+// Clamp restored band settings to the bands available in the current image.
 function validBandSelection(selection, bandCount) {
   const count = Number(bandCount) || 1
   const defaults = defaultBandSelection(count)
@@ -24,13 +26,15 @@ function validBandSelection(selection, bandCount) {
   )
 }
 
+// Validate and clamp restored display intensity values.
 function validBandStrengths(strengths) {
   return Object.fromEntries(['r', 'g', 'b'].map(channel => {
     const strength = Number(strengths?.[channel])
-    return [channel, Number.isFinite(strength) ? Math.min(Math.max(strength, 0), 100) : 0]
+    return [channel, Number.isFinite(strength) ? Math.min(Math.max(strength, -100), 100) : 0]
   }))
 }
 
+// Coordinates the training, verification, and analysis screens and their shared state.
 function TrainingWorkspace({
   project,
   page = 'training',
@@ -40,8 +44,10 @@ function TrainingWorkspace({
   onBackToVerification,
   onBackToTraining
 }) {
+  // Shared workspace state is passed to the panels and map through props.
   const [imageData, setImageData] = useState(null)
   const [uploading, setUploading] = useState(false)
+  const [loadingProjectAssets, setLoadingProjectAssets] = useState(true)
   const [overlayUploading, setOverlayUploading] = useState(false)
   const [overlayData, setOverlayData] = useState(null)
   const [overlayVisible, setOverlayVisible] = useState(true)
@@ -57,6 +63,7 @@ function TrainingWorkspace({
   const [highlightSize, setHighlightSize] = useState(DEFAULT_HIGHLIGHT_SIZE)
   const [mapResetKey, setMapResetKey] = useState(0)
 
+  // Refs hold the imperative map API and settings needed by asynchronous callbacks.
   const mapRef = useRef(null)
   const bandSettingsRef = useRef({
     bandSelection: defaultBandSelection(1),
@@ -65,6 +72,7 @@ function TrainingWorkspace({
   const projectSettingsLoaded = useRef(false)
   const settingsSaveTimer = useRef(null)
 
+  // Debounce settings updates so rapid slider changes do not create many API requests.
   function scheduleBandSettingsSave(bandSelectionValue, bandStrengthsValue) {
     const settings = {
       bandSelection: bandSelectionValue,
@@ -91,19 +99,45 @@ function TrainingWorkspace({
     }, 250)
   }
 
+  // Restore saved TIFF files and display settings whenever a project is opened.
   useEffect(() => {
     let cancelled = false
 
+    // Fetch the saved project record, then rebuild browser File objects for its TIFFs.
     async function loadProjectAssets() {
-      if (!project?.id) return
+      setLoadingProjectAssets(true)
       projectSettingsLoaded.current = false
+
+      if (!project?.id) {
+        setLoadingProjectAssets(false)
+        return
+      }
+
       try {
         const response = await fetch(`/api/projects/${project.id}`)
         if (!response.ok) throw new Error('Failed to load saved project images')
         const savedProject = await response.json()
         if (cancelled) return
 
-        const mainImage = savedProject.assets?.main || null
+        // Convert each saved file URL back into a browser File for OpenLayers.
+        async function restoreAsset(asset) {
+          if (!asset?.url) return asset
+          const fileResponse = await fetch(asset.url)
+          if (!fileResponse.ok) throw new Error(`Failed to load ${asset.filename || 'saved TIFF'}`)
+          const blob = await fileResponse.blob()
+          const file = new File([blob], asset.filename || 'saved-image.tif', {
+            type: blob.type || 'image/tiff'
+          })
+          return { ...asset, file }
+        }
+
+        const [mainImage, overlayImage] = await Promise.all([
+          restoreAsset(savedProject.assets?.main || null),
+          restoreAsset(savedProject.assets?.overlay || null)
+        ])
+        if (cancelled) return
+
+        // Restore the saved band settings before enabling automatic settings saves.
         const selection = validBandSelection(
           savedProject.settings?.bandSelection,
           mainImage?.bands
@@ -112,11 +146,13 @@ function TrainingWorkspace({
         bandSettingsRef.current = { bandSelection: selection, bandStrengths: strengths }
         setBandSelection(selection)
         setBandStrengths(strengths)
-        setImageData(savedProject.assets?.main || null)
-        setOverlayData(savedProject.assets?.overlay || null)
+        setImageData(mainImage)
+        setOverlayData(overlayImage)
         projectSettingsLoaded.current = true
       } catch (error) {
         console.error(error)
+      } finally {
+        if (!cancelled) setLoadingProjectAssets(false)
       }
     }
 
@@ -124,20 +160,24 @@ function TrainingWorkspace({
     return () => { cancelled = true }
   }, [project?.id])
 
+  // Update one highlight layer without replacing the other layer definitions.
   function updateHighlightLayer(id, changes) {
     setHighlightLayers(current =>
       current.map(layer => (layer.id === id ? { ...layer, ...changes } : layer))
     )
   }
 
+  // Derive page-specific rendering and controls from the navigation prop.
   const isAnalysisPage = page === 'analysis'
   const isVerificationPage = page === 'verification'
 
+  // Clear any active drawing tool when switching between training and verification.
   useEffect(() => {
     // Do not carry an active drawing interaction between screens.
     setActiveTool(null)
   }, [page])
 
+  // Upload the main TIFF, store its metadata and browser File, and reset image-specific settings.
   async function handleImageUpload(event) {
     const file = event.target.files[0]
     if (!file) return
@@ -179,6 +219,7 @@ function TrainingWorkspace({
   }
 
 
+  // Upload the verification overlay and restore its default visibility and opacity.
   async function handleOverlayUpload(event) {
     const file = event.target.files?.[0]
     if (!file) return
@@ -203,21 +244,25 @@ function TrainingWorkspace({
     }
   }
 
+  // Toggle the verification image color-inversion setting.
   function toggleHue() {
     setHueInverted(current => !current)
   }
 
+  // Toggle backend-generated full-resolution edge detection for the overlay.
   function toggleEdgeDetection() {
     setEdgeDetected(current => !current)
   }
 
   // channel is 'r', 'g' or 'b'; bandNumber is 1-based
+  // Update one RGB channel assignment and schedule the settings to be saved.
   function changeBand(channel, bandNumber) {
     const selection = { ...bandSettingsRef.current.bandSelection, [channel]: bandNumber }
     setBandSelection(selection)
     scheduleBandSettingsSave(selection, bandSettingsRef.current.bandStrengths)
   }
 
+  // Update one RGB channel intensity and schedule the settings to be saved.
   function changeBandStrengths(channel, strength) {
     const strengths = { ...bandSettingsRef.current.bandStrengths, [channel]: strength }
     setBandStrengths(strengths)
@@ -225,6 +270,7 @@ function TrainingWorkspace({
     // console.log("Strengths:",bandStrengths)
   }
 
+  // Restore display defaults and clear map annotations/highlights after confirmation.
   function resetImageChanges() {
     const confirmed = window.confirm(
       'Reset band and display settings and remove all annotations and highlights? Imported images and label classes will be kept.'
@@ -247,6 +293,7 @@ function TrainingWorkspace({
     setMapResetKey(key => key + 1)
   }
 
+  // Render the toolbar, workspace panels, map, or analysis page for the active screen.
   return (
     <div className="training-workspace">
       <header className="workspace-header">
@@ -306,7 +353,7 @@ function TrainingWorkspace({
               onClick={() => setEdgeDetected(current => !current)}
               disabled={!overlayData}
               aria-pressed={edgeDetected}
-              title="Toggle Sobel edge detection on the overlay image"
+              title="Toggle full-resolution class-boundary edge detection on the overlay image"
             >
               Edge
             </button>
@@ -329,14 +376,16 @@ function TrainingWorkspace({
             </>
           )}
 
-          <button
-            className={activeTool === 'Polygon' ? 'tool-active' : ''}
-            onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
-            disabled={!imageData}
-            aria-pressed={activeTool === 'Polygon'}
-          >
-            Polygon
-          </button>
+          {!isVerificationPage && (
+            <button
+              className={activeTool === 'Polygon' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
+              disabled={!imageData}
+              aria-pressed={activeTool === 'Polygon'}
+            >
+              Polygon
+            </button>
+          )}
 
           {isVerificationPage && (
             <button
@@ -525,8 +574,8 @@ function TrainingWorkspace({
             </aside>
 
             <main className="workspace-viewer" style={{ position: 'relative' }}>
-              {uploading ? (
-                <p>Loading TIFF image...</p>
+              {loadingProjectAssets || uploading ? (
+                <p>Loading image...</p>
               ) : imageData ? (
                 <MapComponent
                   key={mapResetKey}

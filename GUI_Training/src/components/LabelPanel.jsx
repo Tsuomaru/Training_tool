@@ -1,9 +1,13 @@
 import { useState } from 'react'
 
+// Displays label classes and lets users organize their visibility and subclasses.
 function LabelPanel({ classes, setClasses }) {
   const [newClassName, setNewClassName] = useState('')
   const [newSubclassName, setNewSubclassName] = useState('')
 
+  // These input values are local to the panel; the label list itself belongs to the workspace.
+
+  // Add a new top-level label class to the shared label list.
   function addClass() {
     const name = newClassName.trim()
     if (!name) return
@@ -18,6 +22,7 @@ function LabelPanel({ classes, setClasses }) {
     setNewClassName('')
   }
 
+  // Add a child label under the selected parent class.
   function addSubclass(classId) {
     const name = newSubclassName.trim()
     if (!name) return
@@ -31,6 +36,7 @@ function LabelPanel({ classes, setClasses }) {
     setNewSubclassName('')
   }
 
+  // Toggle visibility for a class or one of its subclasses.
   function toggleVisibility(classId, subclassId = null) {
     setClasses(previous => previous.map(labelClass => {
       if (labelClass.id !== classId) return labelClass
@@ -44,12 +50,14 @@ function LabelPanel({ classes, setClasses }) {
     }))
   }
 
+  // Expand or collapse a class to show or hide its subclasses.
   function toggleExpanded(classId) {
     setClasses(previous => previous.map(labelClass =>
       labelClass.id === classId ? { ...labelClass, expanded: !labelClass.expanded } : labelClass
     ))
   }
 
+  // Render the class list, visibility controls, and subclass forms.
   return (
     <section className="label-panel">
       <h3>Label Classes</h3>

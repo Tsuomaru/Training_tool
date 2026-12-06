@@ -16,6 +16,7 @@ import 'ol/ol.css'
 import TileLayer from 'ol/layer/WebGLTile.js'
 import GeoTIFF from 'ol/source/GeoTIFF.js'
 
+// Build the OpenLayers stroke style used for highlight lines and their drawing preview.
 function createHighlightStyle(color = '#ffeb3b', width = 20) {
   return new Style({
     stroke: new Stroke({
@@ -29,6 +30,7 @@ function createHighlightStyle(color = '#ffeb3b', width = 20) {
 
 // Undo/redo entries hold { type: 'add' | 'remove', items: [{ feature, source }] }
 // so a single entry can span several highlight layers (e.g. one erase drag).
+// Apply or reverse one recorded annotation operation for undo and redo.
 function applyEntry(entry, reverse) {
   const shouldAdd = (entry.type === 'add') !== reverse
   entry.items.forEach(({ feature, source }) => {
@@ -37,8 +39,10 @@ function applyEntry(entry, reverse) {
   })
 }
 
+// Default brush width, measured in screen pixels when a stroke is created.
 const DEFAULT_HIGHLIGHT_SIZE = 20 // screen pixels at the zoom level the stroke was drawn
 
+// Owns the OpenLayers map, raster layers, drawing interactions, and undo/redo history.
 const MapComponent = forwardRef(function MapComponent(
   { imageData, overlayData = null, overlayVisible = true, overlayOpacity = 0.5, hueInverted = false, edgeDetected = false, activeTool = null,
     bandSelection = {r:3,g:2,b:1}, 
@@ -47,11 +51,13 @@ const MapComponent = forwardRef(function MapComponent(
     highlightSize = DEFAULT_HIGHLIGHT_SIZE },
   ref
 ) {
+  // Keep OpenLayers objects and history outside React rendering state.
   const mapElement = useRef(null)
   const mapInstance = useRef(null)
   const vectorSource = useRef(null)
   const rasterLayerRef = useRef(null)
-  const overlayLayerRef = useRef(null)
+  const overlayLayerRef = useRef(null) // preview-based edge layer
+  const overlayRasterLayerRef = useRef(null) // native-resolution GeoTIFF layer
   const rasterExtentRef = useRef(null)
   const rasterProjectionRef = useRef(null)
   const drawInteraction = useRef(null)
@@ -65,6 +71,7 @@ const MapComponent = forwardRef(function MapComponent(
   latest.current = { highlightLayers, activeHighlightId, highlightSize }
 
   
+  // Store one vector source and layer for each independently colored highlight group.
   const highlightRegistry = useRef({})
   highlightLayers.forEach(def => {
     if (highlightRegistry.current[def.id]) return
@@ -85,7 +92,9 @@ const MapComponent = forwardRef(function MapComponent(
     highlightRegistry.current[def.id] = { source, layer }
   })
 
+  // Expose map actions to TrainingWorkspace through its mapRef.
   useImperativeHandle(ref, () => ({
+    // Remove the most recent operation and move it to the redo history.
     undo() {
       const entry = undoStack.current.pop()
       if (!entry /*|| !vectorSource.current*/) return
@@ -94,6 +103,7 @@ const MapComponent = forwardRef(function MapComponent(
       // vectorSource.current.removeFeature(feature)
       redoStack.current.push(entry)
     },
+    // Reapply the most recently undone operation.
     redo() {
       const entry = redoStack.current.pop()
       if (!entry /*|| !vectorSource.current*/) return
@@ -102,6 +112,7 @@ const MapComponent = forwardRef(function MapComponent(
       // vectorSource.current.addFeature(feature)
       undoStack.current.push(entry)
     },
+    // Return the current map zoom level for parent components.
     getZoom() {
       return mapInstance.current?.getView().getZoom() ?? null
     },
@@ -109,6 +120,7 @@ const MapComponent = forwardRef(function MapComponent(
 
   
 
+  // Initialize the map and its main raster, overlay, and annotation layers.
   useEffect(() => {
     if (!imageData?.preview || !mapElement.current) return undefined
 
@@ -154,6 +166,8 @@ const MapComponent = forwardRef(function MapComponent(
 
     const overlayLayer = new ImageLayer({ source: null, opacity: overlayOpacity, visible: false })
     overlayLayerRef.current = overlayLayer
+    const overlayRasterLayer = new TileLayer({ source: null, opacity: overlayOpacity, visible: false, preload: 0 })
+    overlayRasterLayerRef.current = overlayRasterLayer
 
     source.on('change', () => {  
       if (source.getState() === 'error') console.error(source.getError())  
@@ -168,7 +182,16 @@ const MapComponent = forwardRef(function MapComponent(
 
     const map = new Map({
       target: mapElement.current,
-      layers: [rasterLayer, overlayLayer, annotationLayer],
+      layers: [rasterLayer, overlayRasterLayer, overlayLayer, annotationLayer],
+      // view: new View({
+      //   projection,
+      //   center: [(extent[0] + extent[2]) / 2, (extent[1] + extent[3]) / 2],
+      //   extent,
+      //   showFullExtent: true,
+      //   zoom: 1,
+      //   minZoom: -4,
+      //   maxZoom: 24
+      // })
     })
     map.setView(source.getView())
 
@@ -189,141 +212,152 @@ const MapComponent = forwardRef(function MapComponent(
       vectorSource.current = null
       rasterLayerRef.current = null
       overlayLayerRef.current = null
+      overlayRasterLayerRef.current = null
       rasterExtentRef.current = null
       rasterProjectionRef.current = null
     }
   }, [imageData])
 
+  // Apply selected TIFF bands and intensity settings to the main raster layer.
   useEffect(() => {  
     const layer = rasterLayerRef.current  
     if (!layer || !mapReady) return  
-    const bandCount = Number(imageData?.bands) || 1  
+    const bandCount = Number(imageData?.bands) || 1
     const pick = n => Math.min(Math.max(n, 1), bandCount)
-    const scale = x => Math.max(0.01, x > 0 ? -x/200 + 1 : (-x/45)**2 + 1) // scales the slider output for smoother ramping
-    const high = x => Math.max(0.01, imageData.mean[pick(x)-1] + 4*imageData.std[pick(x)-1]) // calculates the upper limit of the stretch (4 std)
-    const low = x => imageData.mean[pick(x)-1] - 2*imageData.std[pick(x)-1] // calculates the lower limit of the stretch (2 std)
-    layer.setStyle({  
-      color: [  // stretches the color FROM 2 standard deviations below the mean TO 4 standard deviations above the mean (multiplied by the slider values)
-        'array',  
-        ['/', ['-' ,['band', pick(bandSelection.r)], low(bandSelection.r) ], (scale(bandStrengths.r))*
-                                              (high(bandSelection.r) - low(bandSelection.r)) ],  
-        ['/', ['-', ['band', pick(bandSelection.g)], low(bandSelection.g) ], (scale(bandStrengths.g))*
-                                              (high(bandSelection.g) - low(bandSelection.g)) ],  
-        ['/', ['-', ['band', pick(bandSelection.b)], low(bandSelection.b) ], (scale(bandStrengths.b))*
-                                              (high(bandSelection.b) - low(bandSelection.b)) ],  
-        1  
+    const scale = value => Math.max(0.01, value > 0 ? -value / 200 + 1 : (-value / 45) ** 2 + 1)
+    const high = channel => imageData.mean[pick(bandSelection[channel]) - 1] +
+      4 * imageData.std[pick(bandSelection[channel]) - 1]
+    const low = channel => imageData.mean[pick(bandSelection[channel]) - 1] -
+      2 * imageData.std[pick(bandSelection[channel]) - 1]
+    const range = channel => Math.max(1e-6, high(channel) - low(channel))
+
+    layer.setStyle({
+      color: [
+        'array',
+        ['/', ['-', ['band', pick(bandSelection.r)], low('r')], scale(bandStrengths.r) * range('r')],
+        ['/', ['-', ['band', pick(bandSelection.g)], low('g')], scale(bandStrengths.g) * range('g')],
+        ['/', ['-', ['band', pick(bandSelection.b)], low('b')], scale(bandStrengths.b) * range('b')],
+        1
       ]
     }) 
   }, [bandSelection, mapReady, imageData, bandStrengths])
 
 
+  // Load the original overlay or request a full-resolution edge TIFF from Flask.
   useEffect(() => {
-    const layer = overlayLayerRef.current
-    if (!layer || !mapReady || !overlayData?.preview) {
-      if (layer) {
-        layer.setVisible(false)
-        layer.setSource(null)
+    const previewLayer = overlayLayerRef.current
+    const rasterLayer = overlayRasterLayerRef.current
+    if (!rasterLayer || !mapReady || !overlayData?.file) {
+      if (previewLayer) {
+        previewLayer.setVisible(false)
+        previewLayer.setSource(null)
+      }
+      if (rasterLayer) {
+        rasterLayer.setVisible(false)
+        rasterLayer.setSource(null)
       }
       return undefined
     }
 
-    const width = Number(overlayData.width) || Number(imageData?.width) || 1
-    const height = Number(overlayData.height) || Number(imageData?.height) || 1
-    const projectionFromMetadata = overlayData.crs
-      ? getProjection(overlayData.crs)
-      : (imageData?.crs ? getProjection(imageData.crs) : null)
-    const projection = projectionFromMetadata || new Projection({
-      code: 'IMAGE_PIXELS',
-      units: 'pixels',
-      extent: [0, 0, width, height]
-    })
-    const extent = projectionFromMetadata && overlayData.bounds?.length === 4
-      ? overlayData.bounds.map(Number)
-      : [0, 0, width, height]
-
     let cancelled = false
-    const setOverlaySource = (url, imageWidth, imageHeight) => {
-      if (cancelled) return
-      layer.setSource(new ImageStatic({
-        url,
-        imageExtent: extent,
-        imageSize: [imageWidth, imageHeight],
-        projection,
-        interpolate: true
-      }))
-      layer.setOpacity(overlayOpacity)
-      layer.setVisible(overlayVisible)
+    let activeSource = null
+    const mapProjection = mapInstance.current?.getView()?.getProjection()
+    rasterLayer.setVisible(false)
+    rasterLayer.setSource(null)
+    if (previewLayer) {
+      previewLayer.setVisible(false)
+      previewLayer.setSource(null)
     }
 
-    const originalWidth = Number(overlayData.preview_width) || Math.min(Number(overlayData.width) || 1, 1200)
-    const originalHeight = Number(overlayData.preview_height) || Math.min(Number(overlayData.height) || 1, 1200)
+    // Render the single-band edge result as grayscale.
+    const setGrayEdgeStyle = () => {
+      rasterLayer.setStyle({
+        color: ['array', ['band', 1], ['band', 1], ['band', 1], 1]
+      })
+    }
+
+    // Recreate the original overlay GeoTIFF source and preserve palette rendering when present.
+    const loadOriginalOverlay = () => {
+      activeSource = new GeoTIFF({
+        sources: [{ blob: overlayData.file }],
+        projection: mapProjection || undefined,
+        normalize: false,
+        nodata: 0,
+        interpolate: false,
+        transition: 0
+      })
+      rasterLayer.setSource(activeSource)
+
+      if (overlayData.preview_mode === 'palette') {
+        const colorTable = overlayData.color_table || {}
+        const palette = Array.from({ length: 256 }, (_, value) => {
+          const color = colorTable[String(value)] || [0, 0, 0, 0]
+          const [red = 0, green = 0, blue = 0, alpha = 0] = color
+          return `rgba(${red}, ${green}, ${blue}, ${alpha / 255})`
+        })
+        rasterLayer.setStyle({ color: ['palette', ['band', 1], palette] })
+      } else if (Number(overlayData.bands) === 1) {
+        rasterLayer.setStyle({ color: ['array', ['band', 1], ['band', 1], ['band', 1], 1] })
+      } else {
+        rasterLayer.setStyle(undefined)
+      }
+    }
 
     if (!edgeDetected) {
-      setOverlaySource(overlayData.preview, originalWidth, originalHeight)
-      return () => { cancelled = true }
+      loadOriginalOverlay()
+    } else {
+      // Run edge detection against the original uploaded TIFF on the backend.
+      // The backend processes it in tiles and returns a georeferenced TIFF at
+      // the source raster's exact width, height, transform, and CRS.
+      const formData = new FormData()
+      formData.append('file', overlayData.file, overlayData.file.name || 'overlay.tif')
+      fetch('/api/edge-detection', { method: 'POST', body: formData })
+        .then(async response => {
+          if (!response.ok) {
+            const error = await response.json().catch(() => ({}))
+            throw new Error(error.error || 'Full-resolution edge detection failed')
+          }
+          return response.blob()
+        })
+        .then(edgeBlob => {
+          if (cancelled) return
+          activeSource = new GeoTIFF({
+            sources: [{ blob: edgeBlob }],
+            projection: mapProjection || undefined,
+            normalize: false,
+            nodata: 0,
+            interpolate: false,
+            transition: 0
+          })
+          rasterLayer.setSource(activeSource)
+          setGrayEdgeStyle()
+          rasterLayer.setVisible(overlayVisible)
+        })
+        .catch(error => {
+          if (!cancelled) {
+            console.error(error)
+            window.alert(error.message)
+            rasterLayer.setVisible(false)
+          }
+        })
     }
-
-    // Sobel is applied to the overlay preview itself, so the resulting edge
-    // image remains on the overlay layer and inherits that layer's opacity.
-    const image = new Image()
-    image.onload = () => {
-      if (cancelled) return
-      const canvas = document.createElement('canvas')
-      canvas.width = image.naturalWidth
-      canvas.height = image.naturalHeight
-      const context = canvas.getContext('2d', { willReadFrequently: true })
-      if (!context) return
-      context.drawImage(image, 0, 0)
-      const input = context.getImageData(0, 0, canvas.width, canvas.height).data
-      const output = context.createImageData(canvas.width, canvas.height)
-      const gray = new Float32Array(canvas.width * canvas.height)
-
-      for (let i = 0, pixel = 0; i < input.length; i += 4, pixel++) {
-        gray[pixel] = 0.299 * input[i] + 0.587 * input[i + 1] + 0.114 * input[i + 2]
-      }
-
-      for (let y = 1; y < canvas.height - 1; y++) {
-        for (let x = 1; x < canvas.width - 1; x++) {
-          const topLeft = (y - 1) * canvas.width + x - 1
-          const top = topLeft + 1
-          const topRight = topLeft + 2
-          const left = y * canvas.width + x - 1
-          const right = left + 2
-          const bottomLeft = (y + 1) * canvas.width + x - 1
-          const bottom = bottomLeft + 1
-          const bottomRight = bottomLeft + 2
-          const gx = -gray[topLeft] + gray[topRight] - 2 * gray[left] + 2 * gray[right] - gray[bottomLeft] + gray[bottomRight]
-          const gy = -gray[topLeft] - 2 * gray[top] - gray[topRight] + gray[bottomLeft] + 2 * gray[bottom] + gray[bottomRight]
-          const magnitude = Math.min(255, Math.hypot(gx, gy))
-          const index = (y * canvas.width + x) * 4
-          output.data[index] = magnitude
-          output.data[index + 1] = magnitude
-          output.data[index + 2] = magnitude
-          output.data[index + 3] = 255
-        }
-      }
-      if (cancelled) return
-      context.putImageData(output, 0, 0)
-      setOverlaySource(canvas.toDataURL('image/png'), canvas.width, canvas.height)
-    }
-    image.onerror = () => console.error('Could not load the overlay preview for edge detection.')
-    image.src = overlayData.preview
 
     return () => {
       cancelled = true
-      image.onload = null
-      image.onerror = null
+      if (activeSource) activeSource.dispose?.()
     }
-  }, [edgeDetected, imageData, overlayData, overlayVisible, overlayOpacity, mapReady])
+  }, [edgeDetected, overlayData, mapReady])
 
+  // Keep overlay visibility and opacity synchronized with the workspace controls.
   useEffect(() => {
-    const layer = overlayLayerRef.current
-    if (!layer) return
-    layer.setOpacity(overlayOpacity)
-    layer.setVisible(Boolean(overlayData) && overlayVisible)
-  }, [overlayOpacity, overlayVisible, overlayData, mapReady])
+    const rasterLayer = overlayRasterLayerRef.current
+    if (!rasterLayer) return
+    rasterLayer.setOpacity(overlayOpacity)
+    const hasSource = Boolean(rasterLayer.getSource())
+    rasterLayer.setVisible(Boolean(overlayData) && overlayVisible && hasSource)
+  }, [overlayOpacity, overlayVisible, overlayData, edgeDetected, mapReady])
 
-  // Add highlight layers (and remove when done)
+  // Add the registered highlight vector layers to the initialized map.
   useEffect(() => {
     const map = mapInstance.current
     if (!map || !mapReady) return undefined
@@ -332,7 +366,7 @@ const MapComponent = forwardRef(function MapComponent(
     return () => layers.forEach(layer => map.removeLayer(layer))
   }, [mapReady])
 
-  // Update highlighter visibility and colors
+  // Reflect each highlight layer's selected color and visibility on the map.
   useEffect(() => {
     highlightLayers.forEach(def => {
       const entry = highlightRegistry.current[def.id]
@@ -345,6 +379,7 @@ const MapComponent = forwardRef(function MapComponent(
   const activeHighlightVisible =
     highlightLayers.find(l => l.id === activeHighlightId)?.visible !== false
 
+  // Create the active drawing interaction for points, lines, polygons, or highlights.
   useEffect(() => {
     const map = mapInstance.current
     if (!map || !mapReady) return undefined
@@ -420,6 +455,7 @@ const MapComponent = forwardRef(function MapComponent(
     const entries = Object.values(highlightRegistry.current)
     let erased = []
 
+    // Find highlight features under the pointer and remove each feature only once per drag.
     const eraseAt = pixel => {
       const hits = []
       map.forEachFeatureAtPixel(
@@ -464,6 +500,7 @@ const MapComponent = forwardRef(function MapComponent(
     }
   }, [activeTool, mapReady])
 
+  // The map target is an otherwise empty element managed directly by OpenLayers.
   return (
     <div
       ref={mapElement}

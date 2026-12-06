@@ -4,6 +4,7 @@ export const DEFAULT_HIGHLIGHT_SIZE = 20
 export const MIN_HIGHLIGHT_SIZE = 4
 export const MAX_HIGHLIGHT_SIZE = 80
 
+// Default highlight colors and brush size shared with the map workspace.
 export const DEFAULT_HIGHLIGHT_LAYERS = [
   { id: 'highlight-1', name: 'Highlight 1', color: '#ffeb3b', visible: true },
   { id: 'highlight-2', name: 'Highlight 2', color: '#ff4081', visible: true },
@@ -11,6 +12,7 @@ export const DEFAULT_HIGHLIGHT_LAYERS = [
 ]
 
 // Overlay pinned to the upper-right of the map while the Highlighter tool is active.
+// Provides controls for choosing a highlight layer, its color, visibility, and brush size.
 function HighlighterPanel({
   layers,
   activeId,
