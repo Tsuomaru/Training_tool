@@ -139,20 +139,8 @@ const MapComponent = forwardRef(function MapComponent(
       projection,
       interpolate: true
     })
-    // rasterExtentRef.current = extent
-    // rasterProjectionRef.current = projection
-
-    // const rasterLayer = new ImageLayer({
-    //   source: rasterSource,
-    //   className: 'raster-layer'
-    // })
-    // rasterLayerRef.current = rasterLayer
-    // rasterExtentRef.current = extent
-    // rasterProjectionRef.current = projection
 
     //Using GeoTIFF + TileLayer to allow band manupulation
-    // const res = fetch(imageData.url, {credentials: 'include' })
-    // const blob = res.blob()
     const source = new GeoTIFF({
       sources: [imageData.file
         ? { blob: imageData.file }
@@ -170,15 +158,6 @@ const MapComponent = forwardRef(function MapComponent(
     source.on('change', () => {  
       if (source.getState() === 'error') console.error(source.getError())  
     })
-    // console.log('GeoTIFF url:', imageData.url)
-    // console.log('GeoTIFF file:', imageData.file)
-    // console.log('Max:', imageData.max)
-    // console.log('Min:', imageData.min)
-    // console.log('Mean:', imageData.max)
-    // console.log('Standard Deviation:', imageData.std)
-
-    // console.log('Max dtype:', typeof(imageData.max))
-    // console.log('Min dtype:', typeof(imageData.min))
 
     const annotations = new VectorSource()
     const annotationLayer = new VectorLayer({ source: annotations })
@@ -190,23 +169,12 @@ const MapComponent = forwardRef(function MapComponent(
     const map = new Map({
       target: mapElement.current,
       layers: [rasterLayer, overlayLayer, annotationLayer],
-      // view: new View({
-      //   projection,
-      //   center: [(extent[0] + extent[2]) / 2, (extent[1] + extent[3]) / 2],
-      //   extent,
-      //   showFullExtent: true,
-      //   zoom: 1,
-      //   minZoom: -4,
-      //   maxZoom: 24
-      // })
     })
     map.setView(source.getView())
 
     map.updateSize()
     const mapSize = map.getSize()
-    // if (mapSize) {
-    //   map.getView().fit(extent, { size: mapSize, padding: [24, 24, 24, 24] })
-    // }
+
     mapInstance.current = map
     setMapReady(true)
 
@@ -230,21 +198,22 @@ const MapComponent = forwardRef(function MapComponent(
     const layer = rasterLayerRef.current  
     if (!layer || !mapReady) return  
     const bandCount = Number(imageData?.bands) || 1  
-    const pick = n => Math.min(Math.max(n, 1), bandCount)  
+    const pick = n => Math.min(Math.max(n, 1), bandCount)
+    const scale = x => Math.max(0.01, x > 0 ? -x/200 + 1 : (-x/45)**2 + 1) // scales the slider output for smoother ramping
+    const high = x => Math.max(0.01, imageData.mean[pick(x)-1] + 4*imageData.std[pick(x)-1]) // calculates the upper limit of the stretch (4 std)
+    const low = x => imageData.mean[pick(x)-1] - 2*imageData.std[pick(x)-1] // calculates the lower limit of the stretch (2 std)
     layer.setStyle({  
-      color: [  // stretches the color to 4 standard deviations above the mean (multiplied by the slider values)
+      color: [  // stretches the color FROM 2 standard deviations below the mean TO 4 standard deviations above the mean (multiplied by the slider values)
         'array',  
-        ['/', ['band', pick(bandSelection.r)], ((100-bandStrengths.r)/100)*
-                                              (imageData.mean[pick(bandSelection.r)-1] + 4*imageData.std[pick(bandSelection.r)-1]) ],  
-        ['/', ['band', pick(bandSelection.g)], ((100-bandStrengths.g)/100)*
-                                              (imageData.mean[pick(bandSelection.g)-1] + 4*imageData.std[pick(bandSelection.g)-1]) ],  
-        ['/', ['band', pick(bandSelection.b)], ((100-bandStrengths.b)/100)*
-                                              (imageData.mean[pick(bandSelection.b)-1] + 4*imageData.std[pick(bandSelection.b)-1]) ],  
+        ['/', ['-' ,['band', pick(bandSelection.r)], low(bandSelection.r) ], (scale(bandStrengths.r))*
+                                              (high(bandSelection.r) - low(bandSelection.r)) ],  
+        ['/', ['-', ['band', pick(bandSelection.g)], low(bandSelection.g) ], (scale(bandStrengths.g))*
+                                              (high(bandSelection.g) - low(bandSelection.g)) ],  
+        ['/', ['-', ['band', pick(bandSelection.b)], low(bandSelection.b) ], (scale(bandStrengths.b))*
+                                              (high(bandSelection.b) - low(bandSelection.b)) ],  
         1  
       ]
     }) 
-    // console.log("Band Selection:", bandSelection)
-    // console.log("Band Strengths:", bandStrengths)
   }, [bandSelection, mapReady, imageData, bandStrengths])
 
 
