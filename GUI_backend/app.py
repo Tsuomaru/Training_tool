@@ -20,6 +20,7 @@ from ImageProcessing import read_tiff, convert_annotation_to_pixels
 from database import DB_PATH, get_connection, initialize_database
 from auth import auth, login_required
 from projects import projects
+from ml_integration import train_project
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ["FLASK_SECRET_KEY"]
@@ -34,6 +35,9 @@ IMAGE_STORAGE_PATH = Path(
         "TRAINING_TOOL_IMAGE_STORAGE_PATH",
         Path(__file__).parent / "project_images",
     )
+)
+ML_OUTPUT_PATH = (
+    Path(__file__).resolve().parent / "ml_outputs"
 )
 ANNOTATION_TYPES = {"Point": "Point", "Line": "LineString", "Polygon": "Polygon"}
 
@@ -369,9 +373,7 @@ def project_state(project_id):
         }
     )
 
-@app.route("/api/projects/<project_id>/training-data", methods=["GET"])
-@login_required
-def get_training_data(project_id):
+def prepare_training_data(project_id):
 
     try:
         normalized_project_id = str(uuid.UUID(project_id))
@@ -444,8 +446,9 @@ def get_training_data(project_id):
     except (OSError, ValueError) as error:
         return jsonify({"error": str(error)}), 400
 
-    return jsonify({
+    return {
         "projectId": normalized_project_id,
+        "imagePath": str(image_path),
         "image": {
             "width": image_info["width"],
             "height": image_info["height"],
@@ -460,8 +463,84 @@ def get_training_data(project_id):
         },
         "labelClasses": label_classes,
         "annotations": training_annotations
-    })
+    }
+@app.route("/api/projects/<project_id>/training-data", methods=["GET"])
+@login_required
+def get_training_data(project_id):
 
+    data = prepare_training_data(project_id)
+
+    if not isinstance(data, dict):
+        return data
+
+    data.pop("imagePath", None)
+
+    return jsonify(data)
+
+@app.route("/api/projects/<project_id>/train", methods=["POST"])
+@login_required
+def train_project_model(project_id):
+
+    data = prepare_training_data(project_id)
+
+    if not isinstance(data, dict):
+        return data
+
+    if not data["annotations"]:
+        return jsonify({
+            "error": "No training annotations found"
+        }), 400
+
+    attempt_id = str(uuid.uuid4())
+
+    output_dir = (
+        ML_OUTPUT_PATH
+        / data["projectId"]
+        / attempt_id
+    )
+
+    try:
+        result = train_project(
+            project_id=data["projectId"],
+            image_path=data["imagePath"],
+            annotations=data["annotations"],
+            label_classes=data["labelClasses"],
+            output_dir=output_dir
+        )
+
+        # Preserve label mappings for verification
+        mapping = {
+            "label_id_map": result["label_id_map"],
+            "label_map": result["label_map"]
+        }
+
+        with open(
+            output_dir / "label_mapping.json",
+            "w",
+            encoding="utf-8"
+        ) as file:
+            json.dump(mapping, file, indent=4)
+
+        return jsonify({
+            "projectId": data["projectId"],
+            "attemptId": attempt_id,
+            "status": "completed",
+            "labelMap": result["label_map"]
+        }), 200
+
+    except ValueError as error:
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+        app.logger.exception("Model training failed")
+
+        return jsonify({
+            "error": "Model training failed. Check backend logs."
+        }), 500
+
+    
 @app.route("/api/upload-tiff", methods=["POST"])
 @login_required
 def upload_tiff():

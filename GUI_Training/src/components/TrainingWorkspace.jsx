@@ -30,6 +30,8 @@ function TrainingWorkspace({
   const saveQueueRef = useRef(Promise.resolve())
   const saveSequenceRef = useRef(0)
   const skipNextSaveRef = useRef(false)
+  const [training, setTraining] = useState(false)
+  const [trainingResult, setTrainingResult] = useState(null)
 
   const mapRef = useRef(null)
 
@@ -182,24 +184,45 @@ function TrainingWorkspace({
   )
 
   async function handleTrain() {
-    try {
-      const response = await fetch(
-        `/api/projects/${project.id}/training-data`
-      )
+  if (training) return
 
-      const data = await response.json()
-
-      if (!response.ok) {
-        throw new Error(data.error || "Could not retrieve training data")
-      }
-
-      console.log("Training data:", data)
-
-    } catch (error) {
-      console.error("Training error:", error)
-    }
+  if (saveStatus !== 'saved') {
+    setProjectActionError(
+      'Please wait until all changes are saved before training.'
+    )
+    return
   }
 
+  setTraining(true)
+  setTrainingResult(null)
+  setProjectActionError(null)
+
+  try {
+    const response = await fetch(
+      `/api/projects/${project.id}/train`,
+      {
+        method: 'POST'
+      }
+    )
+
+    const data = await response.json()
+
+    if (!response.ok) {
+      throw new Error(data.error || 'Model training failed')
+    }
+
+    setTrainingResult(data)
+
+    console.log('Training completed:', data)
+
+  } catch (error) {
+    console.error('Training error:', error)
+    setProjectActionError(error.message)
+
+  } finally {
+    setTraining(false)
+  }
+}
   return (
     <div className="training-workspace">
       <header className="workspace-header">
@@ -211,6 +234,17 @@ function TrainingWorkspace({
         <span className={`save-status save-status-${saveStatus}`} role="status">
           {saveStatus === 'saved' ? 'All changes saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save/load error' : 'Loading project…'}
         </span>
+        {training && (
+          <span role="status">
+            Training...
+          </span>
+        )}
+
+        {trainingResult && !training && (
+          <span role="status">
+            Training completed successfully
+          </span>
+        )}
 
         {isVerificationPage ? (
           <button onClick={onBackToTraining}>
@@ -312,11 +346,16 @@ function TrainingWorkspace({
           </button>
 
           <button
-            className="train-button"
             onClick={handleTrain}
-            disabled={!projectLoaded || !imageData || annotations.length === 0}
+            disabled={
+              training ||
+              !projectLoaded ||
+              !imageData ||
+              annotations.length === 0 ||
+              saveStatus !== 'saved'
+            }
           >
-            Train Model
+            {training ? 'Training…' : 'Train Model'}
           </button>
 
           {isVerificationPage ? (

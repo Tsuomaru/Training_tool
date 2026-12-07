@@ -36,3 +36,6 @@ GUI_backend/previews/
 
 # Old virtual environment
 venv_old/
+
+#outputs
+GUI_backend/ml_outputs/
