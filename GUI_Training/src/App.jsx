@@ -32,6 +32,7 @@ function App() {
   const [currentProject, setCurrentProject] = useState(null);
   const [currentPage, setCurrentPage] = useState("training");
   const [theme, setTheme] = useState(getInitialTheme);
+  const [projectRefresh, setProjectRefresh] = useState(0);
 
   // User authentication
   const [user, setUser] = useState(null);
@@ -94,7 +95,7 @@ function App() {
     loadProjects();
 
     return () => controller.abort();
-  }, [user]);
+  }, [user, projectRefresh]);
 
   function toggleTheme() {
     setTheme((prevTheme) => (prevTheme === "dark" ? "light" : "dark"));

@@ -127,3 +127,63 @@ def initialize_database():
             )
             """
         )
+
+                # Project image and overlay assets
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_assets (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                preview_name TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                FOREIGN KEY(project_id)
+                    REFERENCES projects(id) ON DELETE CASCADE,
+                UNIQUE(project_id, role)
+            )
+            """
+        )
+
+        # Project visualization and display settings
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_settings (
+                project_id TEXT PRIMARY KEY,
+                settings_json TEXT NOT NULL,
+                FOREIGN KEY(project_id)
+                    REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )
+
+                # Project assets
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_assets (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                stored_name TEXT NOT NULL,
+                preview_name TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                FOREIGN KEY(project_id)
+                    REFERENCES projects(id) ON DELETE CASCADE,
+                UNIQUE(project_id, role)
+            )
+            """
+        )
+
+        # Project visualization settings
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS project_settings (
+                project_id TEXT PRIMARY KEY,
+                settings_json TEXT NOT NULL,
+                FOREIGN KEY(project_id)
+                    REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )

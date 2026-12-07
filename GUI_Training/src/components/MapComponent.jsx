@@ -10,176 +10,380 @@ import Stroke from 'ol/style/Stroke.js'
 import Style from 'ol/style/Style.js'
 import Draw from 'ol/interaction/Draw.js'
 import Select from 'ol/interaction/Select.js'
+import PointerInteraction from 'ol/interaction/Pointer.js'
 import { get as getProjection } from 'ol/proj.js'
 import Projection from 'ol/proj/Projection.js'
 import GeoJSON from 'ol/format/GeoJSON.js'
+import TileLayer from 'ol/layer/WebGLTile.js'
+import GeoTIFF from 'ol/source/GeoTIFF.js'
 import 'ol/ol.css'
 
-function createHighlightStyle(color = 'yellow', width = 20) {
+const DEFAULT_HIGHLIGHT_SIZE = 20
+
+function createHighlightStyle(color = '#ffeb3b', width = 20) {
   return new Style({
     stroke: new Stroke({
-      color: color,
-      width: width,
+      color,
+      width: Math.max(1, width),
       lineCap: 'round',
       lineJoin: 'round'
     })
   })
 }
 
+function applyEntry(entry, reverse) {
+  const shouldAdd = (entry.type === 'add') !== reverse
+
+  entry.items.forEach(({ feature, source }) => {
+    if (shouldAdd) {
+      source.addFeature(feature)
+    } else {
+      source.removeFeature(feature)
+    }
+  })
+}
+
 const MapComponent = forwardRef(function MapComponent(
-  { imageData, hueInverted = false, edgeDetected = false, activeTool = null,
-    annotations = [], onAnnotationsChange, selectedAnnotationId,
-    onSelectedAnnotationChange, selectedLabelId = null, labelClasses = [] },
+  {
+    imageData,
+    overlayData = null,
+    overlayVisible = true,
+    overlayOpacity = 0.5,
+    hueInverted = false,
+    edgeDetected = false,
+    activeTool = null,
+
+    bandSelection = { r: 3, g: 2, b: 1 },
+    bandStrengths = { r: 0, g: 0, b: 0 },
+
+    highlightLayers = [],
+    activeHighlightId = null,
+    highlightSize = DEFAULT_HIGHLIGHT_SIZE,
+
+    annotations = [],
+    onAnnotationsChange,
+    selectedAnnotationId,
+    onSelectedAnnotationChange,
+    selectedLabelId = null,
+    labelClasses = []
+  },
   ref
 ) {
+  // Map and layer references
   const mapElement = useRef(null)
   const mapInstance = useRef(null)
   const vectorSource = useRef(null)
   const annotationLayerRef = useRef(null)
-  const selectedFeatureIdRef = useRef(selectedAnnotationId)
-  selectedFeatureIdRef.current = selectedAnnotationId
-  const visibilityRef = useRef(new Set())
-  const visibleIds = new Set()
-  for (const c of labelClasses) {
-    if (c.visible === false) continue
-    visibleIds.add(c.id)
-    for (const sub of c.subclasses || []) if (sub.visible !== false) visibleIds.add(sub.id)
-  }
-  visibilityRef.current = visibleIds
-  const canDraw = selectedLabelId != null && visibleIds.has(selectedLabelId)
-  const isVisible = feature => feature.get('labelId') == null || visibilityRef.current.has(feature.get('labelId'))
+
   const rasterLayerRef = useRef(null)
+  const overlayLayerRef = useRef(null)
+  const overlayRasterLayerRef = useRef(null)
+
   const rasterExtentRef = useRef(null)
   const rasterProjectionRef = useRef(null)
+
+  // Drawing and selection
   const drawInteraction = useRef(null)
   const selectInteraction = useRef(null)
+
+  const selectedFeatureIdRef = useRef(selectedAnnotationId)
+  selectedFeatureIdRef.current = selectedAnnotationId
+
+  // Label visibility
+  const visibilityRef = useRef(new Set())
+  const visibleIds = new Set()
+
+  for (const c of labelClasses) {
+    if (c.visible === false) continue
+
+    visibleIds.add(c.id)
+
+    for (const sub of c.subclasses || []) {
+      if (sub.visible !== false) {
+        visibleIds.add(sub.id)
+      }
+    }
+  }
+
+  visibilityRef.current = visibleIds
+
+  const canDraw =
+    selectedLabelId != null &&
+    visibleIds.has(selectedLabelId)
+
+  const isVisible = feature =>
+    feature.get('labelId') == null ||
+    visibilityRef.current.has(feature.get('labelId'))
+
+  // Undo and redo history
   const undoStack = useRef([])
   const redoStack = useRef([])
+
   const annotationsChangeRef = useRef(onAnnotationsChange)
   const selectionChangeRef = useRef(onSelectedAnnotationChange)
-  const [mapReady, setMapReady] = useState(false)
 
   annotationsChangeRef.current = onAnnotationsChange
   selectionChangeRef.current = onSelectedAnnotationChange
 
-  const getAnnotations = useCallback((features = null) => {
-    if (!mapInstance.current || !vectorSource.current) return []
+  const [mapReady, setMapReady] = useState(false)
 
-    const projection = mapInstance.current.getView().getProjection()
+  // Current highlighter settings
+  const latest = useRef({})
+
+  latest.current = {
+    highlightLayers,
+    activeHighlightId,
+    highlightSize,
+    overlayVisible
+  }
+
+  // Independent highlight sources and layers
+  const highlightRegistry = useRef({})
+
+  highlightLayers.forEach(def => {
+    if (highlightRegistry.current[def.id]) return
+
+    const source = new VectorSource()
+
+    const layer = new VectorLayer({
+      source,
+      opacity: 0.5,
+      updateWhileAnimating: true,
+      updateWhileInteracting: true,
+
+      style: (feature, resolution) => {
+        const current = latest.current.highlightLayers.find(
+          l => l.id === def.id
+        )
+
+        const mapUnits =
+          feature.get('size') ??
+          DEFAULT_HIGHLIGHT_SIZE * resolution
+
+        return createHighlightStyle(
+          current?.color,
+          mapUnits / resolution
+        )
+      }
+    })
+
+    highlightRegistry.current[def.id] = {
+      source,
+      layer
+    }
+  })
+
+  // Serialize training annotations for persistence and ML
+  const getAnnotations = useCallback((features = null) => {
+    if (!mapInstance.current || !vectorSource.current) {
+      return []
+    }
+
+    const projection = mapInstance.current
+      .getView()
+      .getProjection()
+
     const collection = new GeoJSON().writeFeaturesObject(
       features || vectorSource.current.getFeatures(),
-      { dataProjection: projection, featureProjection: projection }
+      {
+        dataProjection: projection,
+        featureProjection: projection
+      }
     )
+
     return collection.features.map(feature => ({
       id: String(feature.id),
       labelId: feature.properties?.labelId ?? null,
+
       type: {
         Point: 'Point',
         LineString: 'Line',
         Polygon: 'Polygon'
       }[feature.geometry.type],
+
       geometry: feature.geometry,
       projection: projection.getCode()
     }))
   }, [])
 
-  const notifyAnnotationsChanged = useCallback((features = null) => {
-    annotationsChangeRef.current?.(getAnnotations(features))
-  }, [getAnnotations])
+  const notifyAnnotationsChanged = useCallback(
+    (features = null) => {
+      annotationsChangeRef.current?.(
+        getAnnotations(features)
+      )
+    },
+    [getAnnotations]
+  )
 
+  // Expose map operations to TrainingWorkspace
   useImperativeHandle(ref, () => ({
     undo() {
       const entry = undoStack.current.pop()
-      if (!entry || !vectorSource.current) return
-      entry.source.removeFeature(entry.feature)
+      if (!entry) return
+
+      applyEntry(entry, true)
       redoStack.current.push(entry)
-      if (String(entry.feature.getId()) === String(selectedAnnotationId)) {
-        selectionChangeRef.current?.(null)
+
+      const affectsAnnotations = entry.items.some(
+        item => item.source === vectorSource.current
+      )
+
+      if (affectsAnnotations) {
+        if (
+          entry.type === 'add' &&
+          entry.items.some(
+            item =>
+              item.source === vectorSource.current &&
+              String(item.feature.getId()) ===
+              String(selectedFeatureIdRef.current)
+          )
+        ) {
+          selectionChangeRef.current?.(null)
+        }
+
+        notifyAnnotationsChanged()
       }
-      notifyAnnotationsChanged()
     },
+
     redo() {
       const entry = redoStack.current.pop()
-      if (!entry || !vectorSource.current) return
-      entry.source.addFeature(entry.feature)
+      if (!entry) return
+
+      applyEntry(entry, false)
       undoStack.current.push(entry)
-      notifyAnnotationsChanged()
+
+      const affectsAnnotations = entry.items.some(
+        item => item.source === vectorSource.current
+      )
+
+      if (affectsAnnotations) {
+        notifyAnnotationsChanged()
+      }
     },
+
     getZoom() {
       return mapInstance.current?.getView().getZoom() ?? null
     }
-  }), [notifyAnnotationsChanged, selectedAnnotationId])
+  }), [notifyAnnotationsChanged])
 
+    // Initialize the map and raster layers
   useEffect(() => {
     if (!imageData?.preview || !mapElement.current) return undefined
 
     const width = Number(imageData.width) || 1
     const height = Number(imageData.height) || 1
+
     const projectionFromMetadata = imageData.crs
       ? getProjection(imageData.crs)
       : null
 
-    // Use the GeoTIFF's real coordinate system when OpenLayers knows it.
-    // Otherwise, use image-pixel coordinates so the raster is still viewable.
     const projection = projectionFromMetadata || new Projection({
       code: 'IMAGE_PIXELS',
       units: 'pixels',
       extent: [0, 0, width, height]
     })
-    const extent = projectionFromMetadata && imageData.bounds?.length === 4
-      ? imageData.bounds.map(Number)
-      : [0, 0, width, height]
 
-    const rasterSource = new ImageStatic({
+    const extent =
+      projectionFromMetadata && imageData.bounds?.length === 4
+        ? imageData.bounds.map(Number)
+        : [0, 0, width, height]
+
+    rasterExtentRef.current = extent
+    rasterProjectionRef.current = projection
+
+    // Preview fallback preserves our existing coordinate convention
+    const previewSource = new ImageStatic({
       url: imageData.preview,
       imageExtent: extent,
-      imageSize: [
-        Number(imageData.preview_width) || Math.min(width, 1200),
-        Number(imageData.preview_height) || Math.min(height, 1200)
-      ],
       projection,
       interpolate: false
     })
 
-    const rasterLayer = new ImageLayer({
-      source: rasterSource,
+    const previewLayer = new ImageLayer({
+      source: previewSource,
       className: 'raster-layer'
     })
+
+    // Native-resolution raster for band manipulation
+    const rasterLayer = new TileLayer({
+      source: null,
+      visible: false
+    })
+
     rasterLayerRef.current = rasterLayer
-    rasterExtentRef.current = extent
-    rasterProjectionRef.current = projection
 
-    // Using GeoTIFF + TileLayer to allow band manupulation
-    // const source = new GeoTIFF({
-    //   source: [{ url: imageData.url }],
-    //   convertToRGB: 'auto',
-    //   transition: 0
-    // })
-    // const rasterLayer = new TileLayer({ source })
+    const overlayLayer = new ImageLayer({
+      source: null,
+      opacity: overlayOpacity,
+      visible: false
+    })
 
-    const annotations = new VectorSource()
-    const annotationLayer = new VectorLayer({ source: annotations })
+    overlayLayerRef.current = overlayLayer
+
+    const overlayRasterLayer = new TileLayer({
+      source: null,
+      opacity: overlayOpacity,
+      visible: false,
+      preload: 0
+    })
+
+    overlayRasterLayerRef.current = overlayRasterLayer
+
+    // Training annotations
+    const annotationSource = new VectorSource()
+
+    const annotationLayer = new VectorLayer({
+      source: annotationSource
+    })
+
     const defaultStyle = annotationLayer.getStyleFunction()
     const editingStyles = createLabelEditingStyle()
+
     annotationLayer.setStyle((feature, resolution) => {
       if (!isVisible(feature)) return undefined
-      if (selectedFeatureIdRef.current != null &&
-          String(feature.getId()) === String(selectedFeatureIdRef.current)) {
-        return editingStyles[feature.getGeometry().getType()] || defaultStyle(feature, resolution)
+
+      if (
+        selectedFeatureIdRef.current != null &&
+        String(feature.getId()) ===
+        String(selectedFeatureIdRef.current)
+      ) {
+        return (
+          editingStyles[feature.getGeometry().getType()] ||
+          defaultStyle(feature, resolution)
+        )
       }
+
       return defaultStyle(feature, resolution)
     })
+
     annotationLayerRef.current = annotationLayer
-    vectorSource.current = annotations
+    vectorSource.current = annotationSource
+
     undoStack.current = []
     redoStack.current = []
 
+    Object.values(highlightRegistry.current).forEach(
+      ({ source }) => source.clear()
+    )
+
+    // Preserve the coordinate system used by saved annotations
     const map = new Map({
       target: mapElement.current,
-      layers: [rasterLayer, annotationLayer],
+
+      layers: [
+        previewLayer,
+        rasterLayer,
+        overlayRasterLayer,
+        overlayLayer,
+        annotationLayer
+      ],
+
       view: new View({
         projection,
-        center: [(extent[0] + extent[2]) / 2, (extent[1] + extent[3]) / 2],
+        center: [
+          (extent[0] + extent[2]) / 2,
+          (extent[1] + extent[3]) / 2
+        ],
         extent,
         showFullExtent: true,
         zoom: 1,
@@ -188,28 +392,93 @@ const MapComponent = forwardRef(function MapComponent(
       })
     })
 
-    map.updateSize()
-    const mapSize = map.getSize()
-    if (mapSize) {
-      map.getView().fit(extent, { size: mapSize, padding: [24, 24, 24, 24] })
-    }
     mapInstance.current = map
+
+    let cancelled = false
+    let nativeSource = null
+
+    // Only enable native rendering when its coordinates
+    // are compatible with the annotation coordinate system.
+    if (projectionFromMetadata && (imageData.file || imageData.url)) {
+      nativeSource = new GeoTIFF({
+        sources: [
+          imageData.file
+            ? { blob: imageData.file }
+            : { url: imageData.url }
+        ],
+        convertToRGB: false,
+        normalize: false,
+        interpolate: false,
+        transition: 0
+      })
+
+      nativeSource.getView()
+        .then(viewOptions => {
+          if (cancelled) return
+
+          const nativeProjection =
+            typeof viewOptions.projection === 'string'
+              ? getProjection(viewOptions.projection)
+              : viewOptions.projection
+
+          if (
+            nativeProjection?.getCode() !== projection.getCode()
+          ) {
+            console.warn(
+              'Native raster projection differs from annotation projection.'
+            )
+            return
+          }
+
+          rasterLayer.setSource(nativeSource)
+          rasterLayer.setVisible(true)
+          previewLayer.setVisible(false)
+        })
+        .catch(error => {
+          if (!cancelled) {
+            console.error('Native raster initialization failed:', error)
+          }
+        })
+    }
+
+    map.updateSize()
+
+    const mapSize = map.getSize()
+
+    if (mapSize) {
+      map.getView().fit(extent, {
+        size: mapSize,
+        padding: [24, 24, 24, 24]
+      })
+    }
+
     setMapReady(true)
 
     return () => {
+      cancelled = true
       setMapReady(false)
+
       if (drawInteraction.current) {
         map.removeInteraction(drawInteraction.current)
         drawInteraction.current = null
       }
+
       if (selectInteraction.current) {
         map.removeInteraction(selectInteraction.current)
         selectInteraction.current = null
       }
+
       map.setTarget(undefined)
+
+      rasterLayer.setSource(null)
+      nativeSource?.dispose()
+
       mapInstance.current = null
       vectorSource.current = null
+      annotationLayerRef.current = null
       rasterLayerRef.current = null
+      overlayLayerRef.current = null
+      overlayRasterLayerRef.current = null
       rasterExtentRef.current = null
       rasterProjectionRef.current = null
     }
@@ -283,108 +552,337 @@ const MapComponent = forwardRef(function MapComponent(
     mapInstance.current?.render()
   }, [labelClasses, mapReady, selectedAnnotationId])
 
+    // Apply selected bands and intensity adjustments
   useEffect(() => {
-    const rasterLayer = rasterLayerRef.current
-    const extent = rasterExtentRef.current
-    const projection = rasterProjectionRef.current
-    if (!rasterLayer || !extent || !projection || !imageData?.preview || !mapReady) return undefined
+    const layer = rasterLayerRef.current
 
-    let cancelled = false
+    if (!layer || !mapReady || !imageData) return
 
-    // Restore the original preview whenever edge detection is switched off.
-    if (!edgeDetected) {
-      rasterLayer.setSource(new ImageStatic({
-        url: imageData.preview,
-        imageExtent: extent,
-        imageSize: [
-          Number(imageData.preview_width) || Math.min(Number(imageData.width) || 1, 1200),
-          Number(imageData.preview_height) || Math.min(Number(imageData.height) || 1, 1200)
+    const bandCount = Number(imageData.bands) || 1
+
+    const pick = n =>
+      Math.min(Math.max(Number(n) || 1, 1), bandCount)
+
+    const scale = value =>
+      Math.max(
+        0.01,
+        value > 0
+          ? -value / 200 + 1
+          : (-value / 45) ** 2 + 1
+      )
+
+    const mean = channel =>
+      Number(imageData.mean?.[pick(bandSelection[channel]) - 1])
+
+    const std = channel =>
+      Number(imageData.std?.[pick(bandSelection[channel]) - 1])
+
+    const low = channel =>
+      Number.isFinite(mean(channel)) &&
+      Number.isFinite(std(channel))
+        ? mean(channel) - 2 * std(channel)
+        : 0
+
+    const high = channel =>
+      Number.isFinite(mean(channel)) &&
+      Number.isFinite(std(channel))
+        ? mean(channel) + 4 * std(channel)
+        : 255
+
+    const range = channel =>
+      Math.max(1e-6, high(channel) - low(channel))
+
+    layer.setStyle({
+      color: [
+        'array',
+
+        ['/',
+          ['-', ['band', pick(bandSelection.r)], low('r')],
+          scale(bandStrengths.r) * range('r')
         ],
-        projection,
-        interpolate: false
-      }))
+
+        ['/',
+          ['-', ['band', pick(bandSelection.g)], low('g')],
+          scale(bandStrengths.g) * range('g')
+        ],
+
+        ['/',
+          ['-', ['band', pick(bandSelection.b)], low('b')],
+          scale(bandStrengths.b) * range('b')
+        ],
+
+        1
+      ]
+    })
+  }, [bandSelection, mapReady, imageData, bandStrengths])
+
+    // Load the verification overlay and its edge representation
+  useEffect(() => {
+    const rasterLayer = overlayRasterLayerRef.current
+    const previewLayer = overlayLayerRef.current
+
+    if (!rasterLayer || !mapReady) return undefined
+
+    rasterLayer.setVisible(false)
+    rasterLayer.setSource(null)
+
+    if (previewLayer) {
+      previewLayer.setVisible(false)
+      previewLayer.setSource(null)
+    }
+
+    if (!overlayData?.file) return undefined
+
+    // Avoid displaying an overlay in an incompatible CRS
+    if (overlayData.crs !== imageData?.crs) {
+      console.error('Overlay CRS does not match the main image.')
       return undefined
     }
 
-    // Sobel edge detection runs on a browser canvas and only changes the preview.
-    const image = new Image()
-    image.onload = () => {
-      if (cancelled) return
-      const canvas = document.createElement('canvas')
-      canvas.width = image.naturalWidth
-      canvas.height = image.naturalHeight
-      const context = canvas.getContext('2d', { willReadFrequently: true })
-      context.drawImage(image, 0, 0)
-      const source = context.getImageData(0, 0, canvas.width, canvas.height)
-      const input = source.data
-      const output = context.createImageData(canvas.width, canvas.height)
-      const gray = new Float32Array(canvas.width * canvas.height)
+    let cancelled = false
+    let activeSource = null
 
-      for (let i = 0, pixel = 0; i < input.length; i += 4, pixel++) {
-        gray[pixel] = 0.299 * input[i] + 0.587 * input[i + 1] + 0.114 * input[i + 2]
-      }
+    const controller = new AbortController()
 
-      for (let y = 1; y < canvas.height - 1; y++) {
-        for (let x = 1; x < canvas.width - 1; x++) {
-          const topLeft = (y - 1) * canvas.width + x - 1
-          const top = topLeft + 1
-          const topRight = topLeft + 2
-          const left = y * canvas.width + x - 1
-          const right = left + 2
-          const bottomLeft = (y + 1) * canvas.width + x - 1
-          const bottom = bottomLeft + 1
-          const bottomRight = bottomLeft + 2
+    const mapProjection = mapInstance.current
+      ?.getView()
+      ?.getProjection()
 
-          const gx = -gray[topLeft] + gray[topRight] - 2 * gray[left] + 2 * gray[right] - gray[bottomLeft] + gray[bottomRight]
-          const gy = -gray[topLeft] - 2 * gray[top] - gray[topRight] + gray[bottomLeft] + 2 * gray[bottom] + gray[bottomRight]
-          const magnitude = Math.min(255, Math.hypot(gx, gy))
-          const outputIndex = (y * canvas.width + x) * 4
-          output.data[outputIndex] = magnitude
-          output.data[outputIndex + 1] = magnitude
-          output.data[outputIndex + 2] = magnitude
-          output.data[outputIndex + 3] = 255
+    const loadOverlay = async () => {
+      try {
+        let blob = overlayData.file
+
+        // Request full-resolution edge detection from Flask
+        if (edgeDetected) {
+          const formData = new FormData()
+
+          formData.append(
+            'file',
+            overlayData.file,
+            overlayData.file.name || 'overlay.tif'
+          )
+
+          const response = await fetch('/api/edge-detection', {
+            method: 'POST',
+            body: formData,
+            signal: controller.signal
+          })
+
+          if (!response.ok) {
+            const error = await response.json().catch(() => ({}))
+
+            throw new Error(
+              error.error || 'Full-resolution edge detection failed'
+            )
+          }
+
+          blob = await response.blob()
+        }
+
+        if (cancelled) return
+
+        // Pixel-coordinate fallback for unsupported projections
+        if (mapProjection?.getCode() === 'IMAGE_PIXELS') {
+          if (
+            !edgeDetected &&
+            overlayData.preview &&
+            Number(overlayData.width) === Number(imageData.width) &&
+            Number(overlayData.height) === Number(imageData.height) &&
+            JSON.stringify(overlayData.transform) ===
+              JSON.stringify(imageData.transform)
+          ) {
+            previewLayer.setSource(new ImageStatic({
+              url: overlayData.preview,
+              imageExtent: rasterExtentRef.current,
+              projection: mapProjection,
+              interpolate: false
+            }))
+
+            previewLayer.setVisible(latest.current.overlayVisible)
+          } else {
+            console.warn(
+              'Overlay requires a compatible map projection.'
+            )
+          }
+
+          return
+        }
+
+        activeSource = new GeoTIFF({
+          sources: [{ blob }],
+          normalize: false,
+          convertToRGB: false,
+          interpolate: false,
+          transition: 0
+        })
+
+        const viewOptions = await activeSource.getView()
+
+        if (cancelled) return
+
+        const sourceProjection =
+          typeof viewOptions.projection === 'string'
+            ? getProjection(viewOptions.projection)
+            : viewOptions.projection
+
+        if (
+          sourceProjection?.getCode() !== mapProjection?.getCode()
+        ) {
+          throw new Error('Overlay projection is incompatible.')
+        }
+
+        rasterLayer.setSource(activeSource)
+
+        // Display edge results in grayscale
+        if (edgeDetected) {
+          rasterLayer.setStyle({
+            color: [
+              'array',
+              ['band', 1],
+              ['band', 1],
+              ['band', 1],
+              ['case', ['>', ['band', 1], 0], 1, 0]
+            ]
+          })
+        }
+
+        // Preserve classification colors
+        else if (overlayData.preview_mode === 'palette') {
+          const colorTable = overlayData.color_table || {}
+
+          const palette = Array.from(
+            { length: 256 },
+            (_, value) => {
+              const color =
+                colorTable[String(value)] || [0, 0, 0, 0]
+
+              const [
+                red = 0,
+                green = 0,
+                blue = 0,
+                alpha = 255
+              ] = color
+
+              return `rgba(${red}, ${green}, ${blue}, ${alpha / 255})`
+            }
+          )
+
+          rasterLayer.setStyle({
+            color: ['palette', ['band', 1], palette]
+          })
+        }
+
+        // Single-band overlay
+        else if (Number(overlayData.bands) === 1) {
+          rasterLayer.setStyle({
+            color: [
+              'array',
+              ['/', ['band', 1], 255],
+              ['/', ['band', 1], 255],
+              ['/', ['band', 1], 255],
+              1
+            ]
+          })
+        }
+
+        // RGB overlay
+        else if (Number(overlayData.bands) >= 3) {
+          rasterLayer.setStyle({
+            color: [
+              'array',
+              ['/', ['band', 1], 255],
+              ['/', ['band', 2], 255],
+              ['/', ['band', 3], 255],
+              1
+            ]
+          })
+        }
+
+        else {
+          rasterLayer.setStyle(undefined)
+        }
+
+        rasterLayer.setVisible(latest.current.overlayVisible)
+
+      } catch (error) {
+        if (!cancelled && error.name !== 'AbortError') {
+          console.error('Overlay loading failed:', error)
+          rasterLayer.setVisible(false)
         }
       }
-
-      if (cancelled) return
-      context.putImageData(output, 0, 0)
-      rasterLayer.setSource(new ImageStatic({
-        url: canvas.toDataURL('image/png'),
-        imageExtent: extent,
-        imageSize: [canvas.width, canvas.height],
-        projection,
-        interpolate: false
-      }))
     }
-    image.onerror = () => console.error('Could not load the image preview for edge detection.')
-    image.src = imageData.preview
+
+    loadOverlay()
 
     return () => {
       cancelled = true
-      image.onload = null
-      image.onerror = null
+      controller.abort()
+
+      rasterLayer.setSource(null)
+      activeSource?.dispose()
     }
-  }, [edgeDetected, imageData, mapReady])
 
-  // create the highlighter layer
-  const highlightSource = useRef(new VectorSource()).current
-    const highlightLayer = useRef(
-      new VectorLayer({
-        source: highlightSource,
-        style: createHighlightStyle(),
-        opacity: 0.5
-      })
-    ).current
+  }, [edgeDetected, overlayData, imageData, mapReady])
 
+  // Synchronize overlay visibility and opacity
+  useEffect(() => {
+    const layers = [
+      overlayLayerRef.current,
+      overlayRasterLayerRef.current
+    ]
+
+    layers.forEach(layer => {
+      if (!layer) return
+
+      layer.setOpacity(overlayOpacity)
+
+      layer.setVisible(
+        Boolean(overlayData) &&
+        overlayVisible &&
+        Boolean(layer.getSource())
+      )
+    })
+
+  }, [overlayOpacity, overlayVisible, overlayData, edgeDetected, mapReady])
+
+    // Attach highlight layers to the map
   useEffect(() => {
     const map = mapInstance.current
-    if (!map || !mapReady) return
-    map.addLayer(highlightLayer)
-    return () => map.removeLayer(highlightLayer)
-  }, [highlightLayer, mapReady])
 
+    if (!map || !mapReady) return undefined
+
+    const layers = Object.values(highlightRegistry.current)
+      .map(({ layer }) => layer)
+
+    layers.forEach(layer => map.addLayer(layer))
+
+    return () => {
+      layers.forEach(layer => map.removeLayer(layer))
+    }
+  }, [mapReady, highlightLayers])
+
+  // Synchronize highlight color and visibility
+  useEffect(() => {
+    highlightLayers.forEach(def => {
+      const entry = highlightRegistry.current[def.id]
+
+      if (!entry) return
+
+      entry.layer.setVisible(def.visible !== false)
+      entry.layer.changed()
+    })
+  }, [highlightLayers, mapReady])
+
+  const activeHighlightVisible = highlightLayers.some(
+    layer =>
+      layer.id === activeHighlightId &&
+      layer.visible !== false
+  )
+
+  // Drawing interactions
   useEffect(() => {
     const map = mapInstance.current
+
     if (!map || !mapReady) return undefined
 
     if (drawInteraction.current) {
@@ -392,42 +890,96 @@ const MapComponent = forwardRef(function MapComponent(
       drawInteraction.current = null
     }
 
+    const isHighlighter = activeTool === 'Highlighter'
+
     const drawType = {
       Point: 'Point',
       Line: 'LineString',
-      Polygon: 'Polygon',
-      Highlighter: 'Highlighter'
+      Polygon: 'Polygon'
     }[activeTool]
 
-    if (!drawType || !vectorSource.current) return undefined
-    if (drawType !== 'Highlighter' && !canDraw) return undefined
+    let targetSource
 
-    const targetSource = drawType === 'Highlighter' ? highlightSource : vectorSource.current
+    if (isHighlighter) {
+      const entry = highlightRegistry.current[activeHighlightId]
 
-    // use highlighter if highlighter, otherwise do normal new draw routine
-    const draw = 
-      drawType === 'Highlighter'
-        ? new Draw({
-            source: highlightSource,
-            type: 'LineString',
-            freehand: true,
-            style: createHighlightStyle(),
-            stopClick: true,
-          })
-        : new Draw({ source: vectorSource.current, type: drawType })
-    
-    if (drawType === 'Highlighter') {
+      if (!entry || !activeHighlightVisible) {
+        return undefined
+      }
+
+      targetSource = entry.source
+
+    } else {
+      // Training annotations require a visible, selected label
+      if (!drawType || !vectorSource.current || !canDraw) {
+        return undefined
+      }
+
+      targetSource = vectorSource.current
+    }
+
+    const draw = isHighlighter
+      ? new Draw({
+          source: targetSource,
+          type: 'LineString',
+          freehand: true,
+          stopClick: true,
+
+          style: () => {
+            const {
+              highlightLayers: defs,
+              activeHighlightId: id,
+              highlightSize: size
+            } = latest.current
+
+            return createHighlightStyle(
+              defs.find(layer => layer.id === id)?.color,
+              size
+            )
+          }
+        })
+      : new Draw({
+          source: targetSource,
+          type: drawType
+        })
+
+    if (isHighlighter) {
       draw.getOverlay().setOpacity(0.5)
     }
 
     draw.on('drawend', event => {
       event.feature.setId(crypto.randomUUID())
-      if (drawType !== 'Highlighter') event.feature.set('labelId', selectedLabelId)
-      undoStack.current.push({ feature: event.feature, source: targetSource })
+
+      if (isHighlighter) {
+        const resolution = map.getView().getResolution() || 1
+
+        event.feature.set(
+          'size',
+          latest.current.highlightSize * resolution
+        )
+
+      } else {
+        event.feature.set('labelId', selectedLabelId)
+      }
+
+      undoStack.current.push({
+        type: 'add',
+        items: [{
+          feature: event.feature,
+          source: targetSource
+        }]
+      })
+
       redoStack.current = []
-      if (drawType !== 'Highlighter') {
+
+      // Only training annotations are persisted
+      if (!isHighlighter) {
         const features = vectorSource.current.getFeatures()
-        if (!features.includes(event.feature)) features.push(event.feature)
+
+        if (!features.includes(event.feature)) {
+          features.push(event.feature)
+        }
+
         notifyAnnotationsChanged(features)
       }
     })
@@ -438,10 +990,118 @@ const MapComponent = forwardRef(function MapComponent(
     return () => {
       draw.abortDrawing()
       map.removeInteraction(draw)
-      if (drawInteraction.current === draw) drawInteraction.current = null
-    }
-  }, [activeTool, highlightSource, mapReady, notifyAnnotationsChanged, selectedLabelId, canDraw])
 
+      if (drawInteraction.current === draw) {
+        drawInteraction.current = null
+      }
+    }
+
+  }, [
+    activeTool,
+    mapReady,
+    activeHighlightId,
+    activeHighlightVisible,
+    selectedLabelId,
+    canDraw,
+    notifyAnnotationsChanged
+  ])
+
+  // Eraser interaction for verification highlights only
+  useEffect(() => {
+    const map = mapInstance.current
+
+    if (!map || !mapReady || activeTool !== 'Eraser') {
+      return undefined
+    }
+
+    let erased = []
+
+    const eraseAt = pixel => {
+      const entries = Object.values(highlightRegistry.current)
+        .filter(entry => entry.layer.getVisible())
+
+      const hits = []
+
+      map.forEachFeatureAtPixel(
+        pixel,
+
+        (feature, layer) => {
+          const entry = entries.find(e => e.layer === layer)
+
+          if (entry) {
+            hits.push({
+              feature,
+              source: entry.source
+            })
+          }
+        },
+
+        {
+          layerFilter: layer =>
+            entries.some(entry => entry.layer === layer),
+
+          hitTolerance: 4
+        }
+      )
+
+      hits.forEach(hit => {
+        if (erased.some(entry => entry.feature === hit.feature)) {
+          return
+        }
+
+        hit.source.removeFeature(hit.feature)
+        erased.push(hit)
+      })
+    }
+
+    const recordErased = () => {
+      if (erased.length) {
+        undoStack.current.push({
+          type: 'remove',
+          items: erased
+        })
+
+        redoStack.current = []
+      }
+
+      erased = []
+    }
+
+    const eraser = new PointerInteraction({
+      handleDownEvent: event => {
+        erased = []
+        eraseAt(event.pixel)
+        return true
+      },
+
+      handleDragEvent: event => {
+        eraseAt(event.pixel)
+      },
+
+      handleUpEvent: () => {
+        recordErased()
+        return false
+      }
+    })
+
+    map.addInteraction(eraser)
+
+    const element = map.getTargetElement()
+
+    if (element) {
+      element.style.cursor = 'crosshair'
+    }
+
+    return () => {
+      recordErased()
+      map.removeInteraction(eraser)
+
+      if (element) {
+        element.style.cursor = ''
+      }
+    }
+
+  }, [activeTool, mapReady])
   return (
     <div
       ref={mapElement}

@@ -8,6 +8,7 @@ from rasterio.transform import Affine
 from pixel_pipeline import run_pipeline, TrainingConfig
 from pixel_pipeline.extraction import densify_polygon
 from predict_image import predict_image
+from predict_image import predict_image
 
 def geometry_to_pixels(geometry, width, height):
     geometry_type = geometry["type"]
@@ -246,3 +247,34 @@ def train_project(
         "label_id_map": label_id_map,
         "label_map": label_map
     }
+
+def apply_project_model(
+    image_path,
+    attempt_dir,
+    use_nir=False
+):
+    attempt_dir = Path(attempt_dir)
+
+    model_path = attempt_dir / "training" / "model.joblib"
+    prediction_dir = attempt_dir / "prediction"
+
+    if not model_path.is_file():
+        raise ValueError("Trained model not found")
+
+    band_map, _ = get_band_configuration(
+        image_path,
+        use_nir=use_nir
+    )
+
+    result = predict_image(
+        model_path=model_path,
+        image_path=image_path,
+        output_dir=prediction_dir,
+        band_map=band_map,
+        tile_size=1024,
+        write_confidence=False,
+        make_preview=False,
+        write_pixel_table=False
+    )
+
+    return result

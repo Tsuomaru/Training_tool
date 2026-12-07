@@ -1,8 +1,56 @@
-
 import BandPanel from './BandPanel'
 import LabelPanel from './LabelPanel'
 import MapComponent from './MapComponent'
+import HighlighterPanel, {
+  DEFAULT_HIGHLIGHT_LAYERS,
+  DEFAULT_HIGHLIGHT_SIZE
+} from './HighlighterPanel'
 import { useEffect, useRef, useState } from 'react'
+
+// Choose default RGB band numbers.
+function defaultBandSelection(bandCount) {
+  const count = Number(bandCount) || 1
+  return {
+    r: Math.min(3, count),
+    g: Math.min(2, count),
+    b: 1
+  }
+}
+
+// Keep restored band selections within the available band count.
+function validBandSelection(selection, bandCount) {
+  const count = Number(bandCount) || 1
+  const defaults = defaultBandSelection(count)
+
+  return Object.fromEntries(
+    Object.keys(defaults).map(channel => {
+      const band = Number(selection?.[channel])
+
+      return [
+        channel,
+        Number.isInteger(band)
+          ? Math.min(Math.max(band, 1), count)
+          : defaults[channel]
+      ]
+    })
+  )
+}
+
+// Validate restored band intensity values.
+function validBandStrengths(strengths) {
+  return Object.fromEntries(
+    ['r', 'g', 'b'].map(channel => {
+      const strength = Number(strengths?.[channel])
+
+      return [
+        channel,
+        Number.isFinite(strength)
+          ? Math.min(Math.max(strength, -100), 100)
+          : 0
+      ]
+    })
+  )
+}
 
 function TrainingWorkspace({
   project,
@@ -13,27 +61,109 @@ function TrainingWorkspace({
   onBackToVerification,
   onBackToTraining
 }) {
+    // Main image and overlay state
   const [imageData, setImageData] = useState(null)
   const [uploading, setUploading] = useState(false)
+  const [loadingProjectAssets, setLoadingProjectAssets] = useState(true)
+  const [overlayUploading, setOverlayUploading] = useState(false)
+  const [overlayData, setOverlayData] = useState(null)
+  const [overlayVisible, setOverlayVisible] = useState(true)
+  const [overlayOpacity, setOverlayOpacity] = useState(0.5)
+
+  // Map interactions and image manipulation
   const [activeTool, setActiveTool] = useState(null)
   const [hueInverted, setHueInverted] = useState(false)
   const [edgeDetected, setEdgeDetected] = useState(false)
+  const [bandSelection, setBandSelection] = useState(defaultBandSelection(1))
+  const [bandStrengths, setBandStrengths] = useState({ r: 0, g: 0, b: 0 })
+  const [mapResetKey, setMapResetKey] = useState(0)
+
+  // Labels and annotations
   const [labelClasses, setLabelClasses] = useState([])
   const [selectedLabelId, setSelectedLabelId] = useState(null)
-  useEffect(() => { setSelectedLabelId(null) }, [project?.id])
   const [annotations, setAnnotations] = useState([])
   const [selectedAnnotationId, setSelectedAnnotationId] = useState(null)
+
+  useEffect(() => {
+    setSelectedLabelId(null)
+  }, [project?.id])
+
+  // Highlighting
+  const [highlightLayers, setHighlightLayers] = useState(DEFAULT_HIGHLIGHT_LAYERS)
+  const [activeHighlightId, setActiveHighlightId] = useState(
+    DEFAULT_HIGHLIGHT_LAYERS[0].id
+  )
+  const [highlightSize, setHighlightSize] = useState(DEFAULT_HIGHLIGHT_SIZE)
+
+  // Project loading and persistence
   const [projectLoaded, setProjectLoaded] = useState(false)
   const [projectLoadError, setProjectLoadError] = useState('')
   const [saveStatus, setSaveStatus] = useState('loading')
   const [projectActionError, setProjectActionError] = useState('')
+
   const saveQueueRef = useRef(Promise.resolve())
   const saveSequenceRef = useRef(0)
   const skipNextSaveRef = useRef(false)
+
+  // ML training
   const [training, setTraining] = useState(false)
   const [trainingResult, setTrainingResult] = useState(null)
+  const [predicting, setPredicting] = useState(false);
+  const [predictionResult, setPredictionResult] = useState(null);
 
+  // Map and band settings references
   const mapRef = useRef(null)
+
+  const bandSettingsRef = useRef({
+    bandSelection: defaultBandSelection(1),
+    bandStrengths: { r: 0, g: 0, b: 0 }
+  })
+
+  const projectSettingsLoaded = useRef(false)
+  const settingsSaveTimer = useRef(null)
+
+    function scheduleBandSettingsSave(bandSelectionValue, bandStrengthsValue) {
+    const settings = {
+      bandSelection: bandSelectionValue,
+      bandStrengths: bandStrengthsValue
+    }
+
+    bandSettingsRef.current = settings
+
+    if (!projectSettingsLoaded.current) return
+
+    if (settingsSaveTimer.current) {
+      clearTimeout(settingsSaveTimer.current)
+    }
+
+    settingsSaveTimer.current = setTimeout(async () => {
+      try {
+        const response = await fetch(`/api/projects/${project.id}/settings`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(settings)
+        })
+
+        if (!response.ok) {
+          const data = await response.json()
+          throw new Error(data.error || 'Failed to save band settings')
+        }
+      } catch (error) {
+        console.error(error)
+        setProjectActionError(error.message)
+      }
+    }, 250)
+  }
+
+    function updateHighlightLayer(id, changes) {
+    setHighlightLayers(current =>
+      current.map(layer =>
+        layer.id === id
+          ? { ...layer, ...changes }
+          : layer
+      )
+    )
+  }
 
   function deleteAnnotation(id) {
     if (!projectLoaded || !window.confirm('Delete this annotation permanently?')) return
@@ -72,30 +202,117 @@ function TrainingWorkspace({
 
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
+
+    async function restoreAsset(asset) {
+      if (!asset?.url) return asset
+
+      const response = await fetch(asset.url, {
+        signal: controller.signal
+      })
+
+      if (!response.ok) {
+        throw new Error(`Failed to load ${asset.filename || 'saved TIFF'}`)
+      }
+
+      const blob = await response.blob()
+
+      const file = new File(
+        [blob],
+        asset.filename || 'saved-image.tif',
+        { type: blob.type || 'image/tiff' }
+      )
+
+      return { ...asset, file }
+    }
 
     async function loadProjectState() {
+      setProjectLoaded(false)
+      setLoadingProjectAssets(true)
+      setProjectLoadError('')
+      setSaveStatus('loading')
+      projectSettingsLoaded.current = false
+
       try {
-        const response = await fetch(`/api/projects/${project.id}/state`)
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not load project data')
+        const [stateResponse, assetsResponse] = await Promise.all([
+          fetch(`/api/projects/${project.id}/state`, {
+            signal: controller.signal
+          }),
+          fetch(`/api/projects/${project.id}`, {
+            signal: controller.signal
+          })
+        ])
+
+        const state = await stateResponse.json()
+        const savedProject = await assetsResponse.json()
+
+        if (!stateResponse.ok) {
+          throw new Error(state.error || 'Could not load project data')
+        }
+
+        if (!assetsResponse.ok) {
+          throw new Error(savedProject.error || 'Could not load project assets')
+        }
+
+        const mainAsset = savedProject.assets?.main
+          ? { ...state.image, ...savedProject.assets.main }
+          : state.image
+
+        const [mainImage, overlayImage] = await Promise.all([
+          restoreAsset(mainAsset || null),
+          restoreAsset(savedProject.assets?.overlay || null)
+        ])
+
         if (cancelled) return
 
+        const selection = validBandSelection(
+          savedProject.settings?.bandSelection,
+          mainImage?.bands
+        )
+
+        const strengths = validBandStrengths(
+          savedProject.settings?.bandStrengths
+        )
+
+        bandSettingsRef.current = {
+          bandSelection: selection,
+          bandStrengths: strengths
+        }
+
+        setBandSelection(selection)
+        setBandStrengths(strengths)
+
+        setImageData(mainImage)
+        setOverlayData(overlayImage)
+
         skipNextSaveRef.current = true
-        setImageData(data.image)
-        setAnnotations(data.annotations)
-        setLabelClasses(data.labelClasses)
+
+        setAnnotations(state.annotations || [])
+        setLabelClasses(state.labelClasses || [])
+
+        projectSettingsLoaded.current = true
         setProjectLoaded(true)
         setSaveStatus('saved')
+
       } catch (error) {
         if (cancelled) return
+
         setProjectLoadError(error.message)
         setSaveStatus('error')
+
+      } finally {
+        if (!cancelled) {
+          setLoadingProjectAssets(false)
+        }
       }
     }
 
     loadProjectState()
+
     return () => {
       cancelled = true
+      controller.abort()
+      projectSettingsLoaded.current = false
     }
   }, [project.id])
 
@@ -135,7 +352,7 @@ function TrainingWorkspace({
     return () => window.clearTimeout(timer)
   }, [annotations, labelClasses, project.id, projectLoaded])
 
-  async function handleImageUpload(event) {
+    async function handleImageUpload(event) {
     const file = event.target.files[0]
     if (!file) return
 
@@ -149,7 +366,10 @@ function TrainingWorkspace({
     const formData = new FormData()
     formData.append('file', file)
     formData.append('project_id', project.id)
+    formData.append('role', 'main')
+
     if (imageData) formData.append('replace_image', 'true')
+
     setUploading(true)
     setProjectActionError('')
 
@@ -165,12 +385,28 @@ function TrainingWorkspace({
         throw new Error(data.error || 'Upload failed')
       }
 
-      setImageData(data)
+      setImageData({ ...data, file })
+
+      // Clear annotations associated with the previous image.
       setAnnotations([])
       setSelectedAnnotationId(null)
+      setTrainingResult(null)
+
+      // Reset band settings.
+      const selection = defaultBandSelection(data.bands)
+      const strengths = { r: 0, g: 0, b: 0 }
+
+      setBandSelection(selection)
+      setBandStrengths(strengths)
+      scheduleBandSettingsSave(selection, strengths)
+
+      // Reset visualization controls.
       setHueInverted(false)
       setEdgeDetected(false)
       setActiveTool(null)
+      setOverlayVisible(false)
+      setOverlayOpacity(0.5)
+
     } catch (error) {
       setProjectActionError(error.message)
     } finally {
@@ -179,50 +415,223 @@ function TrainingWorkspace({
     }
   }
 
+  async function handleOverlayUpload(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('project_id', project.id)
+    formData.append('role', 'overlay')
+
+    setOverlayUploading(true)
+    setProjectActionError('')
+
+    try {
+      const response = await fetch('/api/upload-tiff', {
+        method: 'POST',
+        body: formData
+      })
+
+      const data = await response.json()
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Overlay upload failed')
+      }
+
+      setOverlayData({ ...data, file })
+      setOverlayVisible(true)
+      setOverlayOpacity(0.5)
+      setEdgeDetected(false)
+
+    } catch (error) {
+      setProjectActionError(error.message)
+    } finally {
+      setOverlayUploading(false)
+      event.target.value = ''
+    }
+  }
+
+  function toggleHue() {
+    setHueInverted(current => !current)
+  }
+
+  function toggleEdgeDetection() {
+    setEdgeDetected(current => !current)
+  }
+
+  function changeBand(channel, bandNumber) {
+    const selection = {
+      ...bandSettingsRef.current.bandSelection,
+      [channel]: Number(bandNumber)
+    }
+
+    setBandSelection(selection)
+
+    scheduleBandSettingsSave(
+      selection,
+      bandSettingsRef.current.bandStrengths
+    )
+  }
+
+  function changeBandStrengths(channel, strength) {
+    const strengths = {
+      ...bandSettingsRef.current.bandStrengths,
+      [channel]: Number(strength)
+    }
+
+    setBandStrengths(strengths)
+
+    scheduleBandSettingsSave(
+      bandSettingsRef.current.bandSelection,
+      strengths
+    )
+  }
+
+  function resetImageChanges() {
+    const confirmed = window.confirm(
+      'Reset band and display settings and remove all annotations and highlights? Imported images and label classes will be kept.'
+    )
+
+    if (!confirmed || !projectLoaded) return
+
+    const selection = defaultBandSelection(imageData?.bands)
+    const strengths = { r: 0, g: 0, b: 0 }
+
+    setBandSelection(selection)
+    setBandStrengths(strengths)
+    scheduleBandSettingsSave(selection, strengths)
+
+    // Clear persisted annotations.
+    setAnnotations([])
+    setSelectedAnnotationId(null)
+    setTrainingResult(null)
+
+    // Reset highlighting.
+    setHighlightLayers(
+      DEFAULT_HIGHLIGHT_LAYERS.map(layer => ({ ...layer }))
+    )
+    setActiveHighlightId(DEFAULT_HIGHLIGHT_LAYERS[0].id)
+    setHighlightSize(DEFAULT_HIGHLIGHT_SIZE)
+
+    // Reset visualization.
+    setActiveTool(null)
+    setHueInverted(false)
+    setEdgeDetected(false)
+    setOverlayVisible(false)
+    setOverlayOpacity(0.5)
+    setMapResetKey(key => key + 1)
+  }
+
   const selectedAnnotation = annotations.find(
     annotation => annotation.id === selectedAnnotationId
   )
 
   async function handleTrain() {
-  if (training) return
+    if (training) return
 
-  if (saveStatus !== 'saved') {
-    setProjectActionError(
-      'Please wait until all changes are saved before training.'
-    )
-    return
-  }
-
-  setTraining(true)
-  setTrainingResult(null)
-  setProjectActionError(null)
-
-  try {
-    const response = await fetch(
-      `/api/projects/${project.id}/train`,
-      {
-        method: 'POST'
-      }
-    )
-
-    const data = await response.json()
-
-    if (!response.ok) {
-      throw new Error(data.error || 'Model training failed')
+    if (saveStatus !== 'saved') {
+      setProjectActionError(
+        'Please wait until all changes are saved before training.'
+      )
+      return
     }
 
-    setTrainingResult(data)
+    setTraining(true)
+    setTrainingResult(null)
+    setProjectActionError(null)
 
-    console.log('Training completed:', data)
+    try {
+      const response = await fetch(
+        `/api/projects/${project.id}/train`,
+        {
+          method: 'POST'
+        }
+      )
 
-  } catch (error) {
-    console.error('Training error:', error)
-    setProjectActionError(error.message)
+      const data = await response.json()
 
-  } finally {
-    setTraining(false)
+      if (!response.ok) {
+        throw new Error(data.error || 'Model training failed')
+      }
+
+      setTrainingResult(data)
+
+      console.log('Training completed:', data)
+
+    } catch (error) {
+      console.error('Training error:', error)
+      setProjectActionError(error.message)
+
+    } finally {
+      setTraining(false)
+    }
   }
-}
+const handlePredict = async () => {
+    if (
+        !trainingResult?.attemptId ||
+        predicting ||
+        training
+    ) return;
+
+    setPredicting(true);
+    setPredictionResult(null);
+    setProjectActionError(null);
+
+    try {
+        const response = await fetch(
+            `/api/projects/${project.id}/predict`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    attemptId: trainingResult.attemptId
+                })
+            }
+        );
+
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(
+                data.error || "Prediction failed"
+            );
+        }
+
+        // Retrieve the generated classification TIFF
+        const overlayResponse = await fetch(data.overlay.url);
+
+        if (!overlayResponse.ok) {
+            throw new Error("Could not retrieve prediction overlay");
+        }
+
+        const blob = await overlayResponse.blob();
+
+        const file = new File(
+            [blob],
+            data.overlay.filename,
+            { type: "image/tiff" }
+        );
+
+        // Automatically load the generated overlay
+        setOverlayData({
+            ...data.overlay,
+            file
+        });
+
+        setOverlayVisible(true);
+        setOverlayOpacity(0.5);
+        setEdgeDetected(false);
+        setPredictionResult(data);
+
+    } catch (error) {
+        setProjectActionError(error.message);
+    } finally {
+        setPredicting(false);
+    }
+};
   return (
     <div className="training-workspace">
       <header className="workspace-header">
@@ -230,7 +639,7 @@ function TrainingWorkspace({
           {project.name}
           {isVerificationPage ? ' — Verification' : isAnalysisPage ? ' — Analysis' : ''}
         </h2>
-       
+
         <span className={`save-status save-status-${saveStatus}`} role="status">
           {saveStatus === 'saved' ? 'All changes saved' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save/load error' : 'Loading project…'}
         </span>
@@ -244,6 +653,14 @@ function TrainingWorkspace({
           <span role="status">
             Training completed successfully
           </span>
+        )}
+
+        {predicting && (
+            <span>Classifying image pixels. Please wait...</span>
+        )}
+
+        {predictionResult && !predicting && (
+            <span>Classification completed successfully.</span>
         )}
 
         {isVerificationPage ? (
@@ -263,33 +680,36 @@ function TrainingWorkspace({
 
       {!isAnalysisPage && (
         <div className="workspace-toolbar">
-          
+
           <label className="import-button">
-            Import TIFF
+            {uploading ? 'Uploading...' : 'Import TIFF'}
             <input
               type="file"
               accept=".tif,.tiff"
               onChange={handleImageUpload}
-              disabled={!projectLoaded || uploading}
+              disabled={!projectLoaded || uploading || training}
               style={{ display: 'none' }}
             />
           </label>
 
-          {isVerificationPage ? (
-            <button
-              className={hueInverted ? 'tool-active' : ''}
-              onClick={() => setHueInverted(current => !current)}
-              disabled={!imageData}
-              aria-pressed={hueInverted}
-              title="Rotate the image hue by 180 degrees"
-            >
-              Color
-            </button>
-          ) : (
+          {isVerificationPage && (
+            <label className="import-button">
+              {overlayUploading ? 'Uploading...' : 'Import Overlay TIFF'}
+              <input
+                type="file"
+                accept=".tif,.tiff"
+                onChange={handleOverlayUpload}
+                disabled={!projectLoaded || overlayUploading}
+                style={{ display: 'none' }}
+              />
+            </label>
+          )}
+
+          {!isVerificationPage && (
             <button
               className={activeTool === 'Point' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Point' ? null : 'Point')}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData || !projectLoaded || training}
               aria-pressed={activeTool === 'Point'}
             >
               Point
@@ -299,10 +719,10 @@ function TrainingWorkspace({
           {isVerificationPage ? (
             <button
               className={edgeDetected ? 'tool-active' : ''}
-              onClick={() => setEdgeDetected(current => !current)}
-              disabled={!imageData || !projectLoaded}
+              onClick={toggleEdgeDetection}
+              disabled={!overlayData || !projectLoaded}
               aria-pressed={edgeDetected}
-              title="Toggle Sobel edge detection on the image"
+              title="Toggle full-resolution class-boundary edge detection"
             >
               Edge
             </button>
@@ -310,71 +730,141 @@ function TrainingWorkspace({
             <button
               className={activeTool === 'Line' ? 'tool-active' : ''}
               onClick={() => setActiveTool(current => current === 'Line' ? null : 'Line')}
-              disabled={!imageData || !projectLoaded}
+              disabled={!imageData || !projectLoaded || training}
               aria-pressed={activeTool === 'Line'}
             >
               Line
             </button>
           )}
 
-          <button
-            className={activeTool === 'Polygon' ? 'tool-active' : ''}
-            onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
-            disabled={!imageData || !projectLoaded}
-            aria-pressed={activeTool === 'Polygon'}
-          >
-            Polygon
-          </button>
-
           {isVerificationPage && (
+            <>
+              <button
+                onClick={toggleHue}
+                disabled={!imageData || !projectLoaded}
+                className={hueInverted ? 'tool-active' : ''}
+                aria-pressed={hueInverted}
+              >
+                Color
+              </button>
+
+              <button
+                onClick={() => setOverlayVisible(value => !value)}
+                disabled={!overlayData || !projectLoaded}
+                aria-pressed={overlayVisible}
+              >
+                {overlayVisible ? 'Hide Overlay' : 'Show Overlay'}
+              </button>
+            </>
+          )}
+
+          {!isVerificationPage && (
             <button
-              className={activeTool === 'Highlighter' ? 'tool-active' : ''}
-              onClick={() => setActiveTool(current => current === 'Highlighter' ? null : 'Highlighter')}
-              disabled={!imageData || !projectLoaded}
-              aria-pressed={activeTool === 'Highlighter'}
+              className={activeTool === 'Polygon' ? 'tool-active' : ''}
+              onClick={() => setActiveTool(current => current === 'Polygon' ? null : 'Polygon')}
+              disabled={!imageData || !projectLoaded || training}
+              aria-pressed={activeTool === 'Polygon'}
             >
-              Highlighter
+              Polygon
             </button>
           )}
 
-          <button onClick={() => mapRef.current?.undo()} disabled={!imageData || !projectLoaded}>
+          {isVerificationPage && (
+            <>
+              <button
+                className={activeTool === 'Highlighter' ? 'tool-active' : ''}
+                onClick={() => setActiveTool(current => current === 'Highlighter' ? null : 'Highlighter')}
+                disabled={!imageData || !projectLoaded}
+                aria-pressed={activeTool === 'Highlighter'}
+              >
+                Highlighter
+              </button>
+
+              <button
+                className={activeTool === 'Eraser' ? 'tool-active' : ''}
+                onClick={() => setActiveTool(current => current === 'Eraser' ? null : 'Eraser')}
+                disabled={!imageData || !projectLoaded}
+                aria-pressed={activeTool === 'Eraser'}
+              >
+                Highlight Eraser
+              </button>
+            </>
+          )}
+
+          <button
+            onClick={() => mapRef.current?.undo()}
+            disabled={!imageData || !projectLoaded || training}
+          >
             Undo
           </button>
 
-          <button onClick={() => mapRef.current?.redo()} disabled={!imageData || !projectLoaded}>
+          <button
+            onClick={() => mapRef.current?.redo()}
+            disabled={!imageData || !projectLoaded || training}
+          >
             Redo
           </button>
 
           <button
-            onClick={handleTrain}
-            disabled={
-              training ||
-              !projectLoaded ||
-              !imageData ||
-              annotations.length === 0 ||
-              saveStatus !== 'saved'
-            }
+            onClick={resetImageChanges}
+            disabled={!imageData || !projectLoaded || training}
+            title="Restore display defaults and remove annotations and highlights"
           >
-            {training ? 'Training…' : 'Train Model'}
+            Reset Image
           </button>
+
+          {!isVerificationPage && (
+            <button
+              onClick={handleTrain}
+              disabled={
+                training ||
+                uploading ||
+                !projectLoaded ||
+                !imageData ||
+                annotations.length === 0 ||
+                saveStatus !== 'saved'
+              }
+            >
+              {training ? 'Training...' : 'Train Model'}
+            </button>
+          )}
+          {isVerificationPage && (
+              <button
+                  onClick={handlePredict}
+                  disabled={
+                      !projectLoaded ||
+                      !imageData ||
+                      !trainingResult?.attemptId ||
+                      training ||
+                      predicting ||
+                      uploading ||
+                      overlayUploading
+                  }
+              >
+                  {predicting ? "Applying Model..." : "Apply Model"}
+              </button>
+          )}
 
           {isVerificationPage ? (
             <>
               <button onClick={onOpenAnalysis}>
                 Analysis
               </button>
+
               <button onClick={onBackToTraining}>
                 Return to Main Project
               </button>
             </>
           ) : (
-            <button onClick={onOpenVerification}>
+            <button
+              onClick={onOpenVerification}
+              disabled={training}
+            >
               Verification Tool
             </button>
           )}
         </div>
       )}
-
       {projectLoadError && <p className="project-error" role="alert">{projectLoadError}</p>}
       {projectActionError && <p className="project-error" role="alert">{projectActionError}</p>}
 
@@ -490,21 +980,65 @@ function TrainingWorkspace({
                 )}
               </section>
 
-              <BandPanel imageData={imageData} />
+              <BandPanel
+                imageData={imageData}
+                bandSelection={bandSelection}
+                onBandChange={changeBand}
+                bandStrengths={bandStrengths}
+                onStrengthChange={changeBandStrengths}
+              />
+
+              {isVerificationPage && overlayData && (
+                <div className="overlay-opacity-control">
+                  <label htmlFor="overlay-opacity">
+                    Overlay opacity: {Math.round(overlayOpacity * 100)}%
+                  </label>
+
+                  <input
+                    id="overlay-opacity"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={overlayOpacity}
+                    onChange={event => setOverlayOpacity(Number(event.target.value))}
+                  />
+                </div>
+              )}
             </aside>
 
-            <main className="workspace-viewer">
-              {!projectLoaded ? (
-                <p>{projectLoadError ? 'Project data could not be loaded.' : 'Loading project data...'}</p>
+            <main
+              className="workspace-viewer"
+              style={{ position: 'relative' }}
+            >
+              {projectLoadError ? (
+                <p>Project data could not be loaded.</p>
+              ) : !projectLoaded || loadingProjectAssets ? (
+                <p>Loading project data...</p>
               ) : uploading ? (
                 <p>Loading TIFF image...</p>
               ) : imageData ? (
                 <MapComponent
+                  key={mapResetKey}
                   ref={mapRef}
                   imageData={imageData}
+
+                  overlayData={isVerificationPage ? overlayData : null}
+                  overlayVisible={overlayVisible}
+                  overlayOpacity={overlayOpacity}
+
                   hueInverted={isVerificationPage && hueInverted}
                   edgeDetected={isVerificationPage && edgeDetected}
-                  activeTool={activeTool}
+
+                  activeTool={training ? null : activeTool}
+
+                  bandSelection={bandSelection}
+                  bandStrengths={bandStrengths}
+
+                  highlightLayers={highlightLayers}
+                  activeHighlightId={activeHighlightId}
+                  highlightSize={highlightSize}
+
                   selectedLabelId={selectedLabelId}
                   labelClasses={labelClasses}
                   annotations={annotations}
@@ -515,6 +1049,21 @@ function TrainingWorkspace({
               ) : (
                 <p>No TIFF image imported</p>
               )}
+
+              {isVerificationPage &&
+                projectLoaded &&
+                imageData &&
+                !uploading &&
+                activeTool === 'Highlighter' && (
+                  <HighlighterPanel
+                    layers={highlightLayers}
+                    activeId={activeHighlightId}
+                    size={highlightSize}
+                    onSelectLayer={setActiveHighlightId}
+                    onChangeLayer={updateHighlightLayer}
+                    onChangeSize={setHighlightSize}
+                  />
+                )}
             </main>
 
             <aside className="workspace-right">

@@ -118,8 +118,32 @@ function ProjectOrganizer({
               className="project-item"
               key={project.id}
               onClick={() => onOpenProject(project)}
+              role="button"
+              tabIndex={0}
+              onKeyDown={event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  onOpenProject(project)
+                }
+              }}
             >
+              {project.preview ? (
+                <img
+                  className="project-thumbnail"
+                  src={project.preview}
+                  alt=""
+                />
+              ) : (
+                <div
+                  className="project-thumbnail project-thumbnail-empty"
+                  aria-hidden="true"
+                >
+                  TIFF
+                </div>
+              )}
+
               <strong>{project.name}</strong>
+
               <span>
                 {project.status} {project.trainingAttempt}
               </span>

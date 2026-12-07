@@ -20,7 +20,12 @@ from ImageProcessing import read_tiff, convert_annotation_to_pixels
 from database import DB_PATH, get_connection, initialize_database
 from auth import auth, login_required
 from projects import projects
-from ml_integration import train_project
+from ml_integration import train_project, apply_project_model
+import shutil
+from werkzeug.datastructures import FileStorage
+from flask import Response
+from rasterio.io import MemoryFile
+from rasterio.windows import Window
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ["FLASK_SECRET_KEY"]
@@ -38,6 +43,9 @@ IMAGE_STORAGE_PATH = Path(
 )
 ML_OUTPUT_PATH = (
     Path(__file__).resolve().parent / "ml_outputs"
+)
+PROJECT_FILES_DIR = (
+    Path(__file__).resolve().parent / "project_files"
 )
 ANNOTATION_TYPES = {"Point": "Point", "Line": "LineString", "Polygon": "Polygon"}
 
@@ -77,6 +85,84 @@ def valid_geometry_coordinates(geometry_type, coordinates):
             )
         )
     return False
+def create_full_resolution_edges(input_path):
+    """Create a full-resolution, single-band edge GeoTIFF in bounded memory.
+
+    For categorical overlays, edge pixels are pixels whose valid neighboring
+    class differs from the center class. Processing is windowed so the entire
+    raster is never loaded into RAM.
+    """
+    with rasterio.open(input_path) as src:
+        if src.count < 1:
+            raise ValueError("The overlay TIFF has no raster bands")
+
+        profile = src.profile.copy()
+        profile.update(
+            driver="GTiff",
+            count=1,
+            dtype="uint8",
+            nodata=0,
+            tiled=True,
+            blockxsize=512,
+            blockysize=512,
+            compress="deflate",
+            predictor=2
+        )
+
+        memory_file = MemoryFile()
+        dst = memory_file.open(**profile)
+        try:
+            # Process manageable tiles with a one-pixel halo around each tile.
+            tile_size = 512
+            for row_off in range(0, src.height, tile_size):
+                height = min(tile_size, src.height - row_off)
+                for col_off in range(0, src.width, tile_size):
+                    width = min(tile_size, src.width - col_off)
+
+                    read_row = max(0, row_off - 1)
+                    read_col = max(0, col_off - 1)
+                    read_bottom = min(src.height, row_off + height + 1)
+                    read_right = min(src.width, col_off + width + 1)
+                    read_window = Window(
+                        read_col, read_row, read_right - read_col, read_bottom - read_row
+                    )
+                    band = src.read(1, window=read_window, masked=True)
+                    values = np.asarray(band.filled(0))
+                    valid = (~np.ma.getmaskarray(band)) & (values != 0)
+
+                    # Pad once so every tile, including image borders, has a
+                    # consistent one-pixel neighborhood around its core.
+                    values = np.pad(values, 1, mode="constant", constant_values=0)
+                    valid = np.pad(valid, 1, mode="constant", constant_values=False)
+                    y0 = row_off - read_row + 1
+                    x0 = col_off - read_col + 1
+                    core = values[y0:y0 + height, x0:x0 + width]
+                    core_valid = valid[y0:y0 + height, x0:x0 + width]
+                    edges = np.zeros((height, width), dtype=np.uint8)
+
+                    # Mark both sides of class boundaries, ignoring NoData (0).
+                    neighbors = (
+                        (values[y0 - 1:y0 + height - 1, x0:x0 + width],
+                         valid[y0 - 1:y0 + height - 1, x0:x0 + width]),
+                        (values[y0 + 1:y0 + height + 1, x0:x0 + width],
+                         valid[y0 + 1:y0 + height + 1, x0:x0 + width]),
+                        (values[y0:y0 + height, x0 - 1:x0 + width - 1],
+                         valid[y0:y0 + height, x0 - 1:x0 + width - 1]),
+                        (values[y0:y0 + height, x0 + 1:x0 + width + 1],
+                         valid[y0:y0 + height, x0 + 1:x0 + width + 1]),
+                    )
+                    for neighbor_values, neighbor_valid in neighbors:
+                        edges |= (core_valid & neighbor_valid & (core != neighbor_values)).astype(np.uint8) * 255
+
+                    dst.write(edges, 1, window=Window(col_off, row_off, width, height))
+            dst.close()
+            return memory_file
+        except Exception:
+            dst.close()
+            memory_file.close()
+            raise
+
+
 
 def make_image_response(
     file_path: Path,
@@ -510,9 +596,11 @@ def train_project_model(project_id):
 
         # Preserve label mappings for verification
         mapping = {
-            "label_id_map": result["label_id_map"],
-            "label_map": result["label_map"]
-        }
+        "label_id_map": result["label_id_map"],
+        "label_map": result["label_map"],
+        "image_path": str(Path(data["imagePath"]).resolve()),
+        "image_mtime": Path(data["imagePath"]).stat().st_mtime_ns
+    }
 
         with open(
             output_dir / "label_mapping.json",
@@ -540,7 +628,267 @@ def train_project_model(project_id):
             "error": "Model training failed. Check backend logs."
         }), 500
 
-    
+def make_preview(image, max_dimension=1200):
+      """Create a browser preview, preserving palette colors and transparency."""
+      scale = min(max_dimension / image.width, max_dimension / image.height, 1)
+      preview_width = max(1, int(image.width * scale))
+      preview_height = max(1, int(image.height * scale))
+
+      # A one-band palette TIFF is a categorical/classification image. Its
+      # color table carries the intended class colors and often NoData alpha.
+      if image.count == 1 and image.colorinterp[0].name == "palette":
+          band = image.read(
+              1,
+              out_shape=(preview_height, preview_width),
+              resampling=Resampling.nearest,
+              masked=True
+          )
+          values = np.asarray(band.filled(0), dtype=np.uint8)
+          masked = np.ma.getmaskarray(band)
+
+          try:
+              color_table = image.colormap(1)
+          except Exception:
+              color_table = {}
+
+          lut = np.zeros((256, 4), dtype=np.uint8)
+          # Keep an unknown class visible rather than silently making it vanish.
+          for value in range(256):
+              lut[value] = (255, 0, 255, 255)
+          for value, color in color_table.items():
+              rgba = tuple(color)
+              if len(rgba) == 3:
+                  rgba = (*rgba, 255)
+              lut[int(value)] = np.asarray(rgba[:4], dtype=np.uint8)
+
+          rgba_preview = lut[values]
+          rgba_preview[masked, 3] = 0
+          if image.nodata is not None:
+              rgba_preview[values == int(image.nodata), 3] = 0
+
+          preview = Image.fromarray(rgba_preview, mode="RGBA")
+          return preview, preview_width, preview_height, "palette"
+
+      # For ordinary imagery, use up to the first three bands. Convert to
+      # float before handling masks/NaNs so uint8 TIFFs are safe.
+      band_indexes = list(range(1, min(image.count, 3) + 1))
+      pixels = image.read(
+          indexes=band_indexes,
+          out_shape=(len(band_indexes), preview_height, preview_width),
+          resampling=Resampling.bilinear,
+          masked=True
+      )
+
+      channels = []
+      for band in pixels:
+          values = np.asarray(band.filled(0), dtype=np.float32)
+          valid = (~np.ma.getmaskarray(band)) & np.isfinite(values)
+          if np.any(valid):
+              low, high = np.percentile(values[valid], [2, 98])
+              if high > low:
+                  scaled = np.clip((values - low) / (high - low) * 255, 0, 255)
+              else:
+                  scaled = np.zeros(values.shape, dtype=np.float32)
+          else:
+              scaled = np.zeros(values.shape, dtype=np.float32)
+          channels.append(scaled.astype(np.uint8))
+
+      if len(channels) == 1:
+          preview = Image.fromarray(channels[0], mode="L")
+      else:
+          while len(channels) < 3:
+              channels.append(channels[-1])
+          preview = Image.fromarray(np.stack(channels, axis=-1), mode="RGB")
+
+      return preview, preview_width, preview_height, "rgb"
+
+def upload_overlay(uploaded_file, project_id):
+    project_dir = PROJECT_FILES_DIR / project_id
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    asset_id = str(uuid.uuid4())
+    stored_name = f"{asset_id}.tif"
+    preview_name = f"{asset_id}.png"
+
+    tif_path = project_dir / stored_name
+    preview_path = project_dir / preview_name
+
+    try:
+        uploaded_file.save(tif_path)
+        info = read_tiff(tif_path)
+
+        with rasterio.open(tif_path) as image:
+            preview, width, height, mode = make_preview(image)
+
+            color_table = None
+            if mode == "palette":
+                color_table = {
+                    str(value): list(color)
+                    for value, color in image.colormap(1).items()
+                }
+
+        preview.save(preview_path, format="PNG")
+
+        metadata = {
+            **info,
+            "preview_width": width,
+            "preview_height": height,
+            "preview_mode": mode,
+            "color_table": color_table,
+        }
+
+        with get_connection() as connection:
+            old_asset = connection.execute(
+                """
+                SELECT stored_name, preview_name
+                FROM project_assets
+                WHERE project_id = ? AND role = 'overlay'
+                """,
+                (project_id,),
+            ).fetchone()
+
+            connection.execute(
+                """
+                INSERT INTO project_assets
+                    (id, project_id, role, filename,
+                     stored_name, preview_name, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, role) DO UPDATE SET
+                    id = excluded.id,
+                    filename = excluded.filename,
+                    stored_name = excluded.stored_name,
+                    preview_name = excluded.preview_name,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    asset_id,
+                    project_id,
+                    "overlay",
+                    uploaded_file.filename,
+                    stored_name,
+                    preview_name,
+                    json.dumps(metadata),
+                ),
+            )
+
+    except Exception as error:
+        tif_path.unlink(missing_ok=True)
+        preview_path.unlink(missing_ok=True)
+        app.logger.exception("Could not save overlay")
+        return jsonify({"error": str(error)}), 400
+
+    # Remove the previous overlay after successful persistence.
+    if old_asset:
+        for old_name in (
+            old_asset["stored_name"],
+            old_asset["preview_name"],
+        ):
+            try:
+                (project_dir / old_name).unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Could not remove old overlay")
+
+    return jsonify({
+        **metadata,
+        "filename": uploaded_file.filename,
+        "asset_id": asset_id,
+        "project_id": project_id,
+        "role": "overlay",
+        "preview": f"/api/project-files/{project_id}/{preview_name}",
+        "url": f"/api/project-files/{project_id}/{stored_name}",
+    }), 201
+
+
+@app.route("/api/projects/<project_id>/predict", methods=["POST"])
+@login_required
+def predict_project_model(project_id):
+    payload = request.get_json(silent=True) or {}
+
+    try:
+        project_id = str(uuid.UUID(project_id))
+        attempt_id = str(uuid.UUID(payload.get("attemptId", "")))
+    except (ValueError, TypeError, AttributeError):
+        return jsonify({"error": "Invalid project or training attempt ID"}), 400
+
+    data = prepare_training_data(project_id)
+
+    if not isinstance(data, dict):
+        return data
+
+    attempt_dir = ML_OUTPUT_PATH / project_id / attempt_id
+    mapping_path = attempt_dir / "label_mapping.json"
+    model_path = attempt_dir / "training" / "model.joblib"
+
+    if not mapping_path.is_file() or not model_path.is_file():
+        return jsonify({"error": "Completed training attempt not found"}), 404
+
+    try:
+        image_path = Path(data["imagePath"]).resolve()
+
+        with open(mapping_path, encoding="utf-8") as file:
+            mapping = json.load(file)
+
+        if (
+            mapping.get("image_path") != str(image_path)
+            or mapping.get("image_mtime") != image_path.stat().st_mtime_ns
+        ):
+            return jsonify({
+                "error": "Please train a new model for the current image"
+            }), 409
+
+        result = apply_project_model(
+            image_path=image_path,
+            attempt_dir=attempt_dir
+        )
+
+        current_data = prepare_training_data(project_id)
+
+        if not isinstance(current_data, dict):
+            return current_data
+
+        current_path = Path(current_data["imagePath"]).resolve()
+
+        if (
+            current_path != image_path
+            or current_path.stat().st_mtime_ns != mapping["image_mtime"]
+        ):
+            return jsonify({
+                "error": "Source image changed during prediction"
+            }), 409
+
+        with open(result.class_raster, "rb") as file:
+            overlay_file = FileStorage(
+                stream=file,
+                filename=result.class_raster.name,
+                content_type="image/tiff"
+            )
+
+            response, status = upload_overlay(
+                overlay_file,
+                project_id
+            )
+
+        if status != 201:
+            return response, status
+
+        return jsonify({
+            "projectId": project_id,
+            "attemptId": attempt_id,
+            "status": "completed",
+            "overlay": response.get_json(),
+            "classCounts": result.class_counts,
+            "nValid": result.n_valid,
+            "nNodata": result.n_nodata,
+            "labelMap": mapping["label_map"]
+        }), 200
+
+    except Exception:
+        app.logger.exception("Model prediction failed")
+        return jsonify({
+            "error": "Model prediction failed. Check backend logs."
+        }), 500
+
+
 @app.route("/api/upload-tiff", methods=["POST"])
 @login_required
 def upload_tiff():
@@ -565,8 +913,20 @@ def upload_tiff():
     uploaded_file = request.files.get("file")
     if uploaded_file is None or not uploaded_file.filename:
         return jsonify({"error": "No file uploaded"}), 400
+
     if not uploaded_file.filename.lower().endswith((".tif", ".tiff")):
         return jsonify({"error": "Only TIFF files are allowed"}), 400
+
+    role = request.form.get("role", "main")
+
+    if role not in ("main", "overlay"):
+        return jsonify({"error": "Invalid TIFF role"}), 400
+
+    if role == "overlay":
+        return upload_overlay(
+            uploaded_file,
+            normalized_project_id
+        )
 
     existing_image = bool(project["image_path"])
     if existing_image and request.form.get("replace_image") != "true":
@@ -602,8 +962,19 @@ def upload_tiff():
         metadata = {
             key: value
             for key, value in image_data.items()
-            if key not in {"filename", "preview", "preview_width", "preview_height"}
+            if key != "filename"
         }
+
+        metadata["url"] = (
+            f"/api/projects/{normalized_project_id}/image"
+        )
+        metadata["preview_mode"] = "rgb"
+        metadata["color_table"] = None
+
+        image_data.update(metadata)
+        image_data["project_id"] = normalized_project_id
+        image_data["role"] = "main"
+
         os.replace(temporary_path, persisted_path)
         temporary_path = None
 
@@ -702,6 +1073,127 @@ def serve_preview(project_id, filename):
     response.headers["Cache-Control"] = "private, no-store"
 
     return response
+
+@app.route(
+    "/api/project-files/<project_id>/<filename>",
+    methods=["GET"]
+)
+@login_required
+def get_project_file(project_id, filename):
+
+    try:
+        normalized_project_id = str(uuid.UUID(project_id))
+    except ValueError:
+        return jsonify({"error": "Project not found"}), 404
+
+    with get_connection() as connection:
+        project = connection.execute(
+            """
+            SELECT id FROM projects
+            WHERE id = ? AND user_id = ?
+            """,
+            (normalized_project_id, session["user_id"]),
+        ).fetchone()
+
+        if project is None:
+            return jsonify({"error": "Project not found"}), 404
+
+        asset = connection.execute(
+            """
+            SELECT id FROM project_assets
+            WHERE project_id = ?
+            AND (stored_name = ? OR preview_name = ?)
+            """,
+            (normalized_project_id, filename, filename),
+        ).fetchone()
+
+        if asset is None:
+            return jsonify({"error": "Project file not found"}), 404
+
+    project_dir = PROJECT_FILES_DIR / normalized_project_id
+
+    response = send_from_directory(project_dir, filename)
+    response.headers["Cache-Control"] = "private, no-store"
+
+    return response
+
+@app.route(
+    "/api/projects/<project_id>/image",
+    methods=["GET"]
+)
+@login_required
+def get_main_image(project_id):
+    try:
+        normalized_project_id = str(uuid.UUID(project_id))
+    except ValueError:
+        return jsonify({"error": "Project not found"}), 404
+
+    with get_connection() as connection:
+        project = connection.execute(
+            """
+            SELECT image_path FROM projects
+            WHERE id = ? AND user_id = ?
+            """,
+            (normalized_project_id, session["user_id"]),
+        ).fetchone()
+
+    if project is None or not project["image_path"]:
+        return jsonify({"error": "Image not found"}), 404
+
+    try:
+        image_path = project_image_path(
+            normalized_project_id,
+            project["image_path"]
+        )
+    except ValueError:
+        return jsonify({"error": "Invalid image path"}), 400
+
+    response = send_from_directory(
+        image_path.parent,
+        image_path.name,
+        mimetype="image/tiff"
+    )
+
+    response.headers["Cache-Control"] = "private, no-store"
+
+    return response
+
+@app.route("/api/edge-detection", methods=["POST"])
+@login_required
+def edge_detection():
+    uploaded = request.files.get("file")
+
+    if uploaded is None or not uploaded.filename:
+        return jsonify({
+            "error": "No overlay TIFF was provided"
+        }), 400
+
+    if not uploaded.filename.lower().endswith((".tif", ".tiff")):
+        return jsonify({
+            "error": "Edge detection requires a TIFF file"
+        }), 400
+
+    with tempfile.TemporaryDirectory() as folder:
+        input_path = Path(folder) / "overlay.tif"
+        uploaded.save(input_path)
+
+        try:
+            with create_full_resolution_edges(input_path) as result:
+                result.seek(0)
+                data = result.read()
+
+            return Response(
+                data,
+                mimetype="image/tiff",
+                headers={
+                    "Content-Disposition":
+                        "inline; filename=overlay-edges.tif"
+                }
+            )
+
+        except Exception as error:
+            app.logger.exception("Edge detection failed")
+            return jsonify({"error": str(error)}), 400
 
 initialize_database()
 
