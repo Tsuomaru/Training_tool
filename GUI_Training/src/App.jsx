@@ -7,6 +7,7 @@ import "./App.css";
 const THEME_STORAGE_KEY = "theme-preference";
 
 function getInitialTheme() {
+  // Restores a saved theme, then falls back to the operating-system preference.
   try {
     const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (savedTheme === "dark" || savedTheme === "light") {
@@ -28,6 +29,7 @@ function getInitialTheme() {
 }
 
 function App() {
+  // Application-level project, navigation, theme, and authentication state.
   const [projects, setProjects] = useState([]);
   const [currentProject, setCurrentProject] = useState(null);
   const [currentPage, setCurrentPage] = useState("training");
@@ -210,6 +212,7 @@ function App() {
           onBack={() => {
             setCurrentProject(null);
             setCurrentPage("training");
+            setProjectRefresh((previous) => previous + 1);
           }}
           onOpenVerification={() => setCurrentPage("verification")}
           onOpenAnalysis={() => setCurrentPage("analysis")}

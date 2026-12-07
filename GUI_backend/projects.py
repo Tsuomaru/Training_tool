@@ -14,6 +14,7 @@ projects = Blueprint("projects", __name__)
 @projects.route("", methods=["GET"])
 @login_required
 def get_projects():
+    """Return projects owned by the authenticated user."""
     user_id = session["user_id"]
 
     with get_connection() as connection:
@@ -39,6 +40,7 @@ def get_projects():
 @projects.route("", methods=["POST"])
 @login_required
 def create_project():
+    """Create a new project for the authenticated user."""
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -78,6 +80,7 @@ def create_project():
 @projects.route("/<project_id>/settings", methods=["PUT"])
 @login_required
 def save_project_settings(project_id):
+    """Persist band selection and contrast settings for a project."""
     settings = request.get_json(silent=True)
 
     if not isinstance(settings, dict):
@@ -135,6 +138,7 @@ def save_project_settings(project_id):
 @projects.route("/<project_id>", methods=["GET"])
 @login_required
 def get_project(project_id):
+    """Return project metadata, settings, and asset locations."""
     with get_connection() as connection:
         row = connection.execute(
             """

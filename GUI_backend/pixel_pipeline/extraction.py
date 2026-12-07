@@ -104,6 +104,7 @@ def build_raw_dataframe(
     reasons = pd.Series("", index=df.index, dtype=object)
 
     def flag(mask: pd.Series, reason: str) -> None:
+        """Mark the first unassigned validation failure for matching rows."""
         reasons[mask & (reasons == "")] = reason
 
     parsed = df["coordinates"].map(_parse_coordinate)
@@ -178,6 +179,7 @@ def densify_polygon(vertices_px: np.ndarray, shape: tuple[int, int] | None = Non
         v = v[:-1]  # drop closing vertex
 
     def clip(pts: np.ndarray) -> np.ndarray:
+        """Remove polygon vertices outside the raster pixel bounds."""
         if shape is None or len(pts) == 0:
             return pts
         h, w = shape

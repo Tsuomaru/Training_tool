@@ -24,6 +24,7 @@ import app as backend
 
 class ProjectPersistenceTests(unittest.TestCase):
     def setUp(self):
+        """Create an isolated database and Flask test client."""
         self.client = backend.app.test_client()
         response = self.client.post(
             "/api/projects", json={"name": "Persistence test"}
@@ -32,6 +33,7 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.project_id = response.get_json()["id"]
 
     def test_project_state_persists_all_annotation_types_and_labels(self):
+        """Verify project state round-trips points, lines, polygons, and labels."""
         state = {
             "annotations": [
                 {
@@ -84,6 +86,7 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.assertEqual(saved["labelClasses"], state["labelClasses"])
 
     def test_invalid_state_does_not_replace_saved_annotations(self):
+        """Verify malformed project state is rejected without replacing saved data."""
         existing = {
             "annotations": [
                 {
@@ -118,6 +121,7 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.assertEqual(saved["annotations"], existing["annotations"])
 
     def test_upload_tiff_persists_and_can_be_loaded_again(self):
+        """Verify a TIFF remains available after upload and project reload."""
         contents = self.make_tiff()
         response = self.client.post(
             "/api/upload-tiff",
@@ -146,6 +150,7 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.assertTrue(saved["image"]["preview"].startswith("data:image/png"))
 
     def test_replacing_tiff_requires_confirmation_and_clears_old_annotations(self):
+        """Verify replacing a raster requires confirmation and clears old annotations."""
         annotation_state = {
             "annotations": [
                 {
@@ -175,6 +180,7 @@ class ProjectPersistenceTests(unittest.TestCase):
         self.assertEqual(saved["image"]["filename"], "second.tif")
 
     def test_existing_projects_are_migrated_without_data_loss(self):
+        """Verify legacy projects receive new assets without losing state."""
         original_db_path = backend.DB_PATH
         legacy_path = Path(TEST_DIRECTORY.name) / f"legacy-{uuid.uuid4()}.db"
         project_id = str(uuid.uuid4())
@@ -205,6 +211,7 @@ class ProjectPersistenceTests(unittest.TestCase):
             backend.DB_PATH = original_db_path
 
     def upload_tiff(self, filename, replace_image=False):
+        """Upload a generated TIFF through the API test client."""
         data = {
             "project_id": self.project_id,
             "file": (BytesIO(self.make_tiff()), filename),
@@ -219,6 +226,7 @@ class ProjectPersistenceTests(unittest.TestCase):
 
     @staticmethod
     def make_tiff():
+        """Create a small in-memory TIFF fixture."""
         with MemoryFile() as memory_file:
             with memory_file.open(
                 driver="GTiff",

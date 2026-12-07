@@ -43,6 +43,7 @@ class ImageSource:
 
     def __init__(self, path: str | Path, band_map: Mapping[str, int] | None = None,
                  nodata: float | None = None):
+        """Open raster metadata and configure lazy pixel access."""
         self.path = Path(path)
         if not self.path.exists():
             raise ImageAccessError(f"Image not found: {self.path}")
@@ -105,9 +106,11 @@ class ImageRegistry:
 
     def __init__(self, images: Mapping[Any, str | Path | ImageSource],
                  band_map: Mapping[str, int] | None = None):
+        """Initialize lazy raster handles for the supplied image mapping."""
         self._spec, self._band_map, self._cache = dict(images), band_map, {}
 
     def get(self, image_id: Any) -> ImageSource:
+        """Return a cached raster handle, creating it on first access."""
         if image_id in self._cache:
             return self._cache[image_id]
         spec = self._spec.get(image_id, self._spec.get(str(image_id)))
@@ -125,6 +128,7 @@ _SYSTEM_ALIASES = {"auto": "auto", "utm": "projected", "projected": "projected",
 
 
 def _fraction_inside(x: np.ndarray, y: np.ndarray, bounds) -> float:
+    """Return the fraction of finite coordinates inside raster bounds."""
     ok = (np.isfinite(x) & np.isfinite(y) & (x >= bounds.left) & (x <= bounds.right)
           & (y >= bounds.bottom) & (y <= bounds.top))
     return float(ok.mean()) if len(ok) else 0.0
@@ -229,6 +233,7 @@ def build_feature_dataframe(
     rejected: list[pd.DataFrame] = []
 
     def reject(idx, reason: str) -> None:
+        """Collect rejected rows with a validation reason."""
         if len(idx):
             rejected.append(raw_df.loc[idx].assign(reason=reason))
 

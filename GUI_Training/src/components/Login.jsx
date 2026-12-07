@@ -2,6 +2,7 @@
 import { useState } from "react";
 
 function Login({ onLogin }) {
+  // Authentication form state switches between registration and sign-in.
   const [isRegistering, setIsRegistering] = useState(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");

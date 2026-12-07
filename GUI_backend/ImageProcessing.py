@@ -76,6 +76,7 @@ def convert_annotation_to_pixels(file_path, geometry, projection):
                 raise ValueError("Rotated or sheared raster is not supported")
 
         def convert_coordinates(coords):
+            """Recursively convert a coordinate array from map or image coordinates."""
             if isinstance(coords[0], (int, float)):
                 x, y = coords[:2]
 

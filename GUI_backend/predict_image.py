@@ -136,6 +136,7 @@ def _block_features(ds, win: Window, band_map: Mapping[str, int], nodata: float 
 
 
 def _tiles(width: int, height: int, size: int):
+    """Yield tile windows that cover a raster edge-to-edge."""
     for y in range(0, height, size):
         for x in range(0, width, size):
             yield Window(x, y, min(size, width - x), min(size, height - y))
@@ -404,6 +405,7 @@ def predict_image(
 
 def _write_preview(img: ImageSource, class_path: Path, png_path: Path,
                    label_map: Mapping[int, str], colors, max_size: int) -> Path:
+    """Write a downsampled prediction preview and return its path."""
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 

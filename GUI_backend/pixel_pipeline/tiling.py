@@ -100,10 +100,12 @@ class Tile:
 
 
 def _tile_id(stem: str, window: Window) -> str:
+    """Create a stable tile identifier from its raster offsets."""
     return f"{stem}_r{int(window.row_off):06d}_c{int(window.col_off):06d}"
 
 
 def _read_tile(src: rasterio.DatasetReader, window: Window, edge: str):
+    """Read a tile and optionally pad edge data to a uniform shape."""
     pad = edge == "pad"
     fill = src.nodata if src.nodata is not None else 0
     data = src.read(window=window, boundless=pad, fill_value=fill if pad else None)
@@ -247,6 +249,7 @@ class TiledInputs:
 
 
 def _as_records_frame(records: Any) -> pd.DataFrame:
+    """Normalize supplied records or a DataFrame to the pipeline input schema."""
     if isinstance(records, pd.DataFrame):
         missing = [c for c in RAW_COLUMNS if c not in records.columns]
         if missing:
@@ -299,6 +302,7 @@ def prepare_tiled_inputs(
     index_parts: list[pd.DataFrame] = []
 
     def reject(idx, reason: str) -> None:
+        """Record rows that cannot be assigned to a tile."""
         if len(idx):
             rejected.append(df.loc[idx].assign(reason=reason))
 

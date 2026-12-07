@@ -135,6 +135,7 @@ def plot_predictions(preds_df: pd.DataFrame, image: ImageSource, image_id: Any,
 
 
 def _json_default(o: Any):
+    """Convert NumPy and pandas objects to JSON-serializable values."""
     if isinstance(o, (np.integer,)):
         return int(o)
     if isinstance(o, (np.floating,)):
@@ -145,6 +146,7 @@ def _json_default(o: Any):
 
 
 def _write_metrics(metrics: dict[str, Any], out: Path) -> None:
+    """Serialize split metrics and confusion matrices for evaluation output."""
     serialisable = {}
     for split_name, m in metrics.items():
         m = dict(m)

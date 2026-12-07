@@ -8,6 +8,7 @@ function ProjectOrganizer({
   user,
   onLogout
 }) {
+  // Project creation, filtering, and account menu state.
   const [showForm, setShowForm] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [search, setSearch] = useState('')

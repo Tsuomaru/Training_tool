@@ -15,6 +15,7 @@ DB_PATH = Path(
 
 @contextmanager
 def get_connection():
+    """Open a configured SQLite connection with commit and rollback handling."""
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
@@ -30,6 +31,7 @@ def get_connection():
 
 
 def initialize_database():
+    """Create all application tables and migrate existing database state."""
     with get_connection() as connection:
 
         # Users table

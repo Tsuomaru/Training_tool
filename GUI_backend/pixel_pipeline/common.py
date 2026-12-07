@@ -71,6 +71,7 @@ def encode_labels(labels: pd.Series, label_map: Mapping[int, str]) -> pd.Series:
     name_to_id = {str(v).strip().lower(): int(k) for k, v in label_map.items()}
 
     def one(v: Any):
+        """Convert one label value to its configured numeric class ID."""
         if v is None or (np.isscalar(v) and pd.isna(v)):
             return pd.NA
         if isinstance(v, (int, np.integer, float, np.floating)) and not isinstance(v, bool):

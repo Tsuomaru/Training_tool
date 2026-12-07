@@ -3,6 +3,7 @@ import { useState } from 'react'
 function LabelPanel({ classes, setClasses, disabled = false, selectedLabelId,
   setSelectedLabelId, annotations = [], selectedAnnotationId, setSelectedAnnotationId,
   onDeleteLabel, onDeleteAnnotation }) {
+  // Label and annotation controls share state with the map and persistence layer.
   function deleteButton(name, action) {
     return (
       <button

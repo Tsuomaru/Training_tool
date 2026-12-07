@@ -14,6 +14,7 @@ auth = Blueprint("auth", __name__)
 # Registration
 @auth.route("/register", methods=["POST"])
 def register():
+    """Create a user, set its session, and return the public profile."""
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -66,6 +67,7 @@ def register():
 # Login
 @auth.route("/login", methods=["POST"])
 def login():
+    """Validate credentials and establish an authenticated session."""
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -105,6 +107,7 @@ def login():
 # Session verification
 @auth.route("/session", methods=["GET"])
 def check_session():
+    """Return the current authenticated user's profile."""
     user_id = session.get("user_id")
 
     if not user_id:
@@ -129,14 +132,17 @@ def check_session():
 # Logout
 @auth.route("/logout", methods=["POST"])
 def logout():
+    """Clear the current authenticated session."""
     session.clear()
     return jsonify({"message": "Logged out"})
 
 
 # Authentication decorator
 def login_required(function):
+    """Require an authenticated, existing user for a route."""
     @wraps(function)
     def wrapper(*args, **kwargs):
+        """Authenticate the request before calling the decorated route."""
         user_id = session.get("user_id")
 
         if not user_id:

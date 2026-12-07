@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from 'react'
 
 // Choose default RGB band numbers.
 function defaultBandSelection(bandCount) {
+  // Defaults mirror the common RGB rendering order while remaining safe for fewer-band rasters.
   const count = Number(bandCount) || 1
   return {
     r: Math.min(3, count),
@@ -110,6 +111,9 @@ function TrainingWorkspace({
   const [trainingResult, setTrainingResult] = useState(null)
   const [predicting, setPredicting] = useState(false);
   const [predictionResult, setPredictionResult] = useState(null);
+  const [analysisData, setAnalysisData] = useState(null)
+  const [analysisLoading, setAnalysisLoading] = useState(false)
+  const [analysisError, setAnalysisError] = useState(null)
 
   // Map and band settings references
   const mapRef = useRef(null)
@@ -122,6 +126,7 @@ function TrainingWorkspace({
   const projectSettingsLoaded = useRef(false)
   const settingsSaveTimer = useRef(null)
 
+    // Coalesces visualization settings so rapid slider changes create one persisted update.
     function scheduleBandSettingsSave(bandSelectionValue, bandStrengthsValue) {
     const settings = {
       bandSelection: bandSelectionValue,
@@ -194,6 +199,76 @@ function TrainingWorkspace({
   const isAnalysisPage = page === 'analysis'
   const isVerificationPage = page === 'verification'
 
+  // Retrieve evaluation results when the Analysis page is opened.
+  useEffect(() => {
+    if (!isAnalysisPage) return
+
+    const controller = new AbortController()
+
+    async function loadAnalysis() {
+      setAnalysisLoading(true)
+      setAnalysisError(null)
+      setAnalysisData(null)
+
+      try {
+        const attemptId = predictionResult?.attemptId
+          || trainingResult?.attemptId
+
+        const query = attemptId
+          ? `?attemptId=${encodeURIComponent(attemptId)}`
+          : ''
+
+        const response = await fetch(
+          `/api/projects/${project.id}/analysis${query}`,
+          { signal: controller.signal }
+        )
+
+        const data = await response.json()
+
+        if (!response.ok) {
+          throw new Error(data.error || 'Could not load analysis')
+        }
+
+        if (!controller.signal.aborted) {
+          setAnalysisData(data)
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setAnalysisError(error.message)
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setAnalysisLoading(false)
+        }
+      }
+    }
+
+    loadAnalysis()
+
+    return () => controller.abort()
+  }, [
+    isAnalysisPage,
+    project.id,
+    trainingResult?.attemptId,
+    predictionResult?.attemptId
+  ])
+    // Format unavailable metrics without treating them as zero.
+  function formatMetric(value) {
+    return Number.isFinite(value) ? value.toFixed(3) : 'NA'
+  }
+
+  function formatPercentage(value) {
+    return Number.isFinite(value)
+      ? `${(value * 100).toFixed(2)}%`
+      : 'NA'
+  }
+
+  function formatCount(value) {
+    return Number.isFinite(value)
+      ? value.toLocaleString()
+      : 'NA'
+  }
+
   useEffect(() => {
     // Reset the map interaction when moving between project screens.
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -204,6 +279,7 @@ function TrainingWorkspace({
     let cancelled = false
     const controller = new AbortController()
 
+    // Restore project rasters, labels, annotations, and visualization settings.
     async function restoreAsset(asset) {
       if (!asset?.url) return asset
 
@@ -869,66 +945,187 @@ const handlePredict = async () => {
       {projectActionError && <p className="project-error" role="alert">{projectActionError}</p>}
 
       {isAnalysisPage ? (
+
         <main className="analysis-page">
           <h2>Project Analysis</h2>
+
           <p className="analysis-intro">
-            Review prediction metrics and performance for each label class.
+            Review model performance on held-out labeled test samples.
           </p>
 
-          <div className="analysis-grid">
-            <section className="analysis-card analysis-card-wide">
-              <h3>Overall performance</h3>
-              <div className="metric-grid">
-                <div className="metric-tile"><span>Overall accuracy</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Correct predictions</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Incorrect predictions</span><strong>NA</strong></div>
-                <div className="metric-tile"><span>Macro F1 score</span><strong>NA</strong></div>
-              </div>
-            </section>
+          {analysisLoading ? (
+            <p>Loading analysis results...</p>
+          ) : analysisError ? (
+            <p className="analysis-empty-note">{analysisError}</p>
+          ) : analysisData ? (
+            <div className="analysis-grid">
 
-            <section className="analysis-card analysis-card-wide">
-              <div className="analysis-card-heading">
-                <div>
-                  <h3>Class performance</h3>
-                  <p>Precision, recall, and F1 score for each label class.</p>
-                </div>
-                <span className="analysis-count">{labelClasses.length} {labelClasses.length === 1 ? 'class' : 'classes'}</span>
-              </div>
-              <div className="analysis-table-wrap">
-                <table className="analysis-table">
-                  <thead><tr><th scope="col">Class</th><th scope="col">Precision</th><th scope="col">Recall</th><th scope="col">F1 score</th></tr></thead>
-                  <tbody>
-                    {labelClasses.length ? labelClasses.map(labelClass => (
-                      <tr key={labelClass.id}><th scope="row">{labelClass.name}</th><td>NA</td><td>NA</td><td>NA</td></tr>
-                    )) : <tr><td className="analysis-empty-row" colSpan="4">Add label classes in the project or verification page to see them here.</td></tr>}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+              {/* Overall evaluation metrics */}
+              <section className="analysis-card analysis-card-wide">
+                <h3>Overall performance</h3>
 
-            <section className="analysis-card analysis-card-wide">
-              <div className="analysis-card-heading">
-                <div>
-                  <h3>Confusion matrix</h3>
-                  <p>Rows show actual classes; columns show predicted classes.</p>
+                <div className="metric-grid">
+                  <div className="metric-tile">
+                    <span>Overall accuracy</span>
+                    <strong>
+                      {formatPercentage(analysisData.accuracy)}
+                    </strong>
+                  </div>
+
+                  <div className="metric-tile">
+                    <span>Correct predictions</span>
+                    <strong>
+                      {formatCount(analysisData.correct)}
+                    </strong>
+                  </div>
+
+                  <div className="metric-tile">
+                    <span>Incorrect predictions</span>
+                    <strong>
+                      {formatCount(analysisData.incorrect)}
+                    </strong>
+                  </div>
+
+                  <div className="metric-tile">
+                    <span>Macro F1 score</span>
+                    <strong>
+                      {formatMetric(analysisData.macroF1)}
+                    </strong>
+                  </div>
+
+                  <div className="metric-tile">
+                    <span>Balanced accuracy</span>
+                    <strong>
+                      {formatPercentage(analysisData.balancedAccuracy)}
+                    </strong>
+                  </div>
+
+                  <div className="metric-tile">
+                    <span>Test samples</span>
+                    <strong>
+                      {formatCount(analysisData.total)}
+                    </strong>
+                  </div>
                 </div>
-              </div>
-              {labelClasses.length ? (
-                <div className="confusion-matrix-wrap">
-                  <table className="confusion-matrix">
-                    <thead><tr><th className="matrix-corner" scope="col">Actual / Predicted</th>{labelClasses.map(labelClass => <th key={labelClass.id} scope="col">{labelClass.name}</th>)}</tr></thead>
-                    <tbody>{labelClasses.map(actualClass => (
-                      <tr key={actualClass.id}>
-                        <th scope="row">{actualClass.name}</th>
-                        {labelClasses.map(predictedClass => <td key={predictedClass.id} aria-label={`${actualClass.name} predicted as ${predictedClass.name}`}>—</td>)}
+
+                {analysisData.classPerformance.some(
+                  item => item.support === 0
+                ) && (
+                  <p className="analysis-empty-note">
+                    Some classes have no test samples.
+                    The reported metrics may not represent
+                    performance across all trained classes.
+                  </p>
+                )}
+              </section>
+
+              {/* Per-class evaluation metrics */}
+              <section className="analysis-card analysis-card-wide">
+                <div className="analysis-card-heading">
+                  <div>
+                    <h3>Class performance</h3>
+                    <p>
+                      Precision, recall, F1 score, and test sample
+                      count for each trained class.
+                    </p>
+                  </div>
+
+                  <span className="analysis-count">
+                    {analysisData.classes.length} classes
+                  </span>
+                </div>
+
+                <div className="analysis-table-wrap">
+                  <table className="analysis-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Class</th>
+                        <th scope="col">Precision</th>
+                        <th scope="col">Recall</th>
+                        <th scope="col">F1 score</th>
+                        <th scope="col">Support</th>
                       </tr>
-                    ))}</tbody>
+                    </thead>
+
+                    <tbody>
+                      {analysisData.classPerformance.map(item => (
+                        <tr key={item.id}>
+                          <th scope="row">{item.name}</th>
+                          <td>{formatMetric(item.precision)}</td>
+                          <td>{formatMetric(item.recall)}</td>
+                          <td>{formatMetric(item.f1)}</td>
+                          <td>{formatCount(item.support)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
                   </table>
                 </div>
-              ) : <p className="analysis-empty-note">Add label classes to create the confusion matrix axes.</p>}
-            </section>
-          </div>
+              </section>
+
+              {/* Confusion matrix using the saved training labels */}
+              <section className="analysis-card analysis-card-wide">
+                <div className="analysis-card-heading">
+                  <div>
+                    <h3>Confusion matrix</h3>
+                    <p>
+                      Rows show actual classes;
+                      columns show predicted classes.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="confusion-matrix-wrap">
+                  <table className="confusion-matrix">
+                    <thead>
+                      <tr>
+                        <th className="matrix-corner" scope="col">
+                          Actual / Predicted
+                        </th>
+
+                        {analysisData.classes.map(item => (
+                          <th key={item.id} scope="col">
+                            {item.name}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {analysisData.classes.map(actualClass => (
+                        <tr key={actualClass.id}>
+                          <th scope="row">
+                            {actualClass.name}
+                          </th>
+
+                          {analysisData.classes.map(predictedClass => (
+                            <td
+                              key={predictedClass.id}
+                              aria-label={
+                                `${actualClass.name} predicted as ${predictedClass.name}`
+                              }
+                            >
+                              {formatCount(
+                                analysisData.confusionMatrix
+                                  [actualClass.name]
+                                  ?.[predictedClass.name] ?? 0
+                              )}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+            </div>
+          ) : (
+            <p className="analysis-empty-note">
+              Train a model to view analysis results.
+            </p>
+          )}
         </main>
+
       ) : (
         <>
           <div className="workspace-content">

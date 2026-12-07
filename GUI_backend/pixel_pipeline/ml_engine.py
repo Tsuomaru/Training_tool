@@ -33,10 +33,12 @@ class ModelBundle:
     label_map: dict[int, str]
 
     def save(self, path: str | Path) -> None:
+        """Persist the complete model bundle for later prediction."""
         joblib.dump(self, path)
 
     @staticmethod
     def load(path: str | Path) -> "ModelBundle":
+        """Restore a previously saved model bundle."""
         return joblib.load(path)
 
 
@@ -144,11 +146,13 @@ def split_train_test(df: pd.DataFrame, *, strategy: str = "auto", test_size: flo
 
 
 def _block_groups(df: pd.DataFrame, block_size: int) -> np.ndarray:
+    """Group samples by image and block index for spatial train/test splitting."""
     return (df["image_id"].astype(str) + "_" + (df["x"] // block_size).astype(str)
             + "_" + (df["y"] // block_size).astype(str)).to_numpy()
 
 
 def _resolve_features(labelled: pd.DataFrame, cfg: TrainingConfig) -> list[str]:
+    """Select configured features that exist and contain usable training data."""
     available = select_feature_columns(labelled)
     if cfg.features is not None:
         bad = [c for c in cfg.features if c not in available]

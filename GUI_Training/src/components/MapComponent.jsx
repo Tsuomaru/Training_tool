@@ -21,6 +21,7 @@ import 'ol/ol.css'
 const DEFAULT_HIGHLIGHT_SIZE = 20
 
 function createHighlightStyle(color = '#ffeb3b', width = 20) {
+  // Converts a highlight definition into an OpenLayers rendering style.
   return new Style({
     stroke: new Stroke({
       color,
@@ -32,6 +33,7 @@ function createHighlightStyle(color = '#ffeb3b', width = 20) {
 }
 
 function applyEntry(entry, reverse) {
+  // Applies or reverses one annotation, label, or highlighter history operation.
   const shouldAdd = (entry.type === 'add') !== reverse
 
   entry.items.forEach(({ feature, source }) => {
@@ -69,6 +71,7 @@ const MapComponent = forwardRef(function MapComponent(
   },
   ref
 ) {
+  // Hosts raster, annotation, drawing, and prediction layers in a projected OpenLayers map.
   // Map and layer references
   const mapElement = useRef(null)
   const mapInstance = useRef(null)
@@ -175,6 +178,7 @@ const MapComponent = forwardRef(function MapComponent(
 
   // Serialize training annotations for persistence and ML
   const getAnnotations = useCallback((features = null) => {
+    // Export visible map features with the projection used to create their geometry.
     if (!mapInstance.current || !vectorSource.current) {
       return []
     }
@@ -291,7 +295,8 @@ const MapComponent = forwardRef(function MapComponent(
     rasterExtentRef.current = extent
     rasterProjectionRef.current = projection
 
-    // Preview fallback preserves our existing coordinate convention
+    // Use georeferenced bounds when a CRS is available; otherwise map pixel origin to [0, 0].
+    // Preview fallback preserves our existing coordinate convention.
     const previewSource = new ImageStatic({
       url: imageData.preview,
       imageExtent: extent,

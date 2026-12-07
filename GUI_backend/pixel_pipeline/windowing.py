@@ -259,6 +259,7 @@ def prepare_windowed_inputs(
     out_windows: dict[Any, Window] = {}
 
     def reject(idx, reason: str) -> None:
+        """Collect window preparation rejects with their validation reason."""
         if len(idx):
             rejected.append(df.loc[idx].assign(reason=reason))
 

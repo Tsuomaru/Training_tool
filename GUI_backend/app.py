@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import json
 import math
 import os
@@ -51,6 +52,7 @@ ANNOTATION_TYPES = {"Point": "Point", "Line": "LineString", "Polygon": "Polygon"
 
 
 def valid_position(position):
+    """Return whether a position is a finite two-coordinate numeric list."""
     return (
         isinstance(position, list)
         and len(position) >= 2
@@ -64,6 +66,7 @@ def valid_position(position):
 
 
 def valid_geometry_coordinates(geometry_type, coordinates):
+    """Validate coordinates for point, line, and polygon annotations."""
     if geometry_type == "Point":
         return valid_position(coordinates)
     if geometry_type == "LineString":
@@ -169,6 +172,7 @@ def make_image_response(
     filename: str,
     project_id: str
 ) -> dict:
+    """Build raster metadata and browser preview information for a project image."""
     info = read_tiff(file_path)
 
     preview_dir = (
@@ -245,6 +249,7 @@ def make_image_response(
     }
 
 def project_image_path(project_id: str, stored_path: str) -> Path:
+    """Resolve a stored image path while ensuring it remains inside the project folder."""
     project_folder = (IMAGE_STORAGE_PATH / str(uuid.UUID(project_id))).resolve()
     image_path = (IMAGE_STORAGE_PATH / stored_path).resolve()
     if image_path.parent != project_folder:
@@ -253,6 +258,7 @@ def project_image_path(project_id: str, stored_path: str) -> Path:
 
 
 def validate_annotations(value, valid_label_ids=None):
+    """Normalize persisted annotations and validate their IDs, labels, and geometries."""
     if not isinstance(value, list):
         raise ValueError("annotations must be a list")
 
@@ -300,6 +306,7 @@ def validate_annotations(value, valid_label_ids=None):
 
 
 def validate_label_classes(value):
+    """Validate label classes and unique parent/subclass identifiers."""
     if not isinstance(value, list):
         raise ValueError("labelClasses must be a list")
 
@@ -339,16 +346,19 @@ def validate_label_classes(value):
 
 @app.route("/")
 def home():
+    """Return a lightweight backend status response."""
     return "Training Tool Backend is running!"
 
 
 @app.route("/api/test")
 def test():
+    """Return a simple response for frontend API connectivity checks."""
     return {"message": "Connected to Flask!"}
 
 @app.route("/api/projects/<project_id>/state", methods=["GET", "PUT"])
 @login_required
 def project_state(project_id):
+    """Get or replace a project's saved labels and annotations."""
     try:
         normalized_project_id = str(uuid.UUID(project_id))
     except ValueError:
@@ -460,6 +470,7 @@ def project_state(project_id):
     )
 
 def prepare_training_data(project_id):
+    """Load project annotations and convert their coordinates to raster pixel geometry."""
 
     try:
         normalized_project_id = str(uuid.UUID(project_id))
@@ -553,6 +564,7 @@ def prepare_training_data(project_id):
 @app.route("/api/projects/<project_id>/training-data", methods=["GET"])
 @login_required
 def get_training_data(project_id):
+    """Return training-ready project metadata and pixel annotations."""
 
     data = prepare_training_data(project_id)
 
@@ -566,6 +578,7 @@ def get_training_data(project_id):
 @app.route("/api/projects/<project_id>/train", methods=["POST"])
 @login_required
 def train_project_model(project_id):
+    """Train and evaluate the project model, then persist its attempt metadata."""
 
     data = prepare_training_data(project_id)
 
@@ -703,6 +716,7 @@ def make_preview(image, max_dimension=1200):
       return preview, preview_width, preview_height, "rgb"
 
 def upload_overlay(uploaded_file, project_id):
+    """Persist an uploaded or generated raster overlay and create a preview."""
     project_dir = PROJECT_FILES_DIR / project_id
     project_dir.mkdir(parents=True, exist_ok=True)
 
@@ -799,9 +813,210 @@ def upload_overlay(uploaded_file, project_id):
     }), 201
 
 
+def sanitize_metrics(value):
+    """Replace non-finite metric values with JSON-compatible nulls."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+
+    if isinstance(value, dict):
+        return {
+            key: sanitize_metrics(item)
+            for key, item in value.items()
+        }
+
+    if isinstance(value, list):
+        return [sanitize_metrics(item) for item in value]
+
+    return value
+
+
+@app.route("/api/projects/<project_id>/analysis", methods=["GET"])
+@login_required
+def get_project_analysis(project_id):
+    """Retrieve evaluation metrics for a completed training attempt."""
+
+    try:
+        project_id = str(uuid.UUID(project_id))
+    except (ValueError, TypeError):
+        return jsonify({"error": "Invalid project ID"}), 400
+
+    # Ensure that the project belongs to the authenticated user.
+    with get_connection() as connection:
+        project = connection.execute(
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?",
+            (project_id, session["user_id"])
+        ).fetchone()
+
+    if project is None:
+        return jsonify({"error": "Project not found"}), 404
+
+    project_dir = ML_OUTPUT_PATH / project_id
+
+    if not project_dir.is_dir():
+        return jsonify({"error": "No training results available"}), 404
+
+    requested_attempt = request.args.get("attemptId")
+
+    # Only consider attempts with complete evaluation output.
+    attempts = [
+        path for path in project_dir.iterdir()
+        if path.is_dir()
+        and (path / "label_mapping.json").is_file()
+        and (path / "training" / "metrics.json").is_file()
+        and (path / "training" / "confusion_matrix_test.csv").is_file()
+        and (path / "training" / "model.joblib").is_file()
+    ]
+
+    if requested_attempt:
+        attempts = [
+            path for path in attempts
+            if path.name == requested_attempt
+        ]
+
+    if not attempts:
+        return jsonify({"error": "No completed training attempt found"}), 404
+
+    try:
+        # Restrict results to attempts trained on the current image.
+        image_path = project_image_path(project_id, project["image_path"])
+
+        if image_path is None or not Path(image_path).is_file():
+            return jsonify({"error": "Project image not found"}), 404
+
+        image_path = Path(image_path).resolve()
+
+        attempts.sort(
+            key=lambda path: (
+                path / "label_mapping.json"
+            ).stat().st_mtime_ns,
+            reverse=True
+        )
+
+        attempt_dir = None
+        mapping = None
+
+        for candidate in attempts:
+            with open(
+                candidate / "label_mapping.json",
+                encoding="utf-8"
+            ) as file:
+                candidate_mapping = json.load(file)
+
+            if (
+                candidate_mapping.get("image_path") == str(image_path)
+                and candidate_mapping.get("image_mtime")
+                == image_path.stat().st_mtime_ns
+            ):
+                attempt_dir = candidate
+                mapping = candidate_mapping
+                break
+
+        if attempt_dir is None:
+            return jsonify({
+                "error": "No training results for the current image"
+            }), 404
+
+        training_dir = attempt_dir / "training"
+
+        with open(
+            training_dir / "metrics.json",
+            encoding="utf-8"
+        ) as file:
+            metrics = json.load(file)
+
+        # Preserve the labels used during training.
+        classes = [
+            {"id": class_id, "name": name}
+            for class_id, name in mapping["label_map"].items()
+        ]
+
+        # Read the test confusion matrix using its actual class names.
+        matrix = {}
+
+        with open(
+            training_dir / "confusion_matrix_test.csv",
+            encoding="utf-8",
+            newline=""
+        ) as file:
+            reader = csv.reader(file)
+            headers = next(reader)
+
+            predicted_classes = [
+                header.removeprefix("pred_")
+                for header in headers[1:]
+            ]
+
+            for row in reader:
+                actual_class = row[0].removeprefix("true_")
+
+                matrix[actual_class] = {
+                    name: int(float(value))
+                    for name, value in zip(
+                        predicted_classes, row[1:]
+                    )
+                }
+
+        correct = sum(
+            values.get(actual_class, 0)
+            for actual_class, values in matrix.items()
+        )
+
+        total = sum(
+            sum(values.values())
+            for values in matrix.values()
+        )
+
+        test_metrics = metrics["test"]
+        per_class = test_metrics["per_class"]
+
+        class_performance = [
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "precision": per_class.get(
+                    item["name"], {}
+                ).get("precision"),
+                "recall": per_class.get(
+                    item["name"], {}
+                ).get("recall"),
+                "f1": per_class.get(
+                    item["name"], {}
+                ).get("f1-score"),
+                "support": per_class.get(
+                    item["name"], {}
+                ).get("support", 0)
+            }
+            for item in classes
+        ]
+
+        return jsonify(sanitize_metrics({
+            "projectId": project_id,
+            "attemptId": attempt_dir.name,
+            "accuracy": test_metrics["accuracy"],
+            "balancedAccuracy": test_metrics["balanced_accuracy"],
+            "macroF1": test_metrics["macro_f1"],
+            "correct": correct,
+            "incorrect": total - correct,
+            "total": total,
+            "classes": classes,
+            "classPerformance": class_performance,
+            "confusionMatrix": matrix,
+            "metrics": metrics
+        })), 200
+
+    except Exception:
+        app.logger.exception("Could not retrieve project analysis")
+        return jsonify({
+            "error": "Could not retrieve project analysis"
+        }), 500
+
+
+
+
 @app.route("/api/projects/<project_id>/predict", methods=["POST"])
 @login_required
 def predict_project_model(project_id):
+    """Apply a completed training attempt to the current project image."""
     payload = request.get_json(silent=True) or {}
 
     try:
@@ -892,6 +1107,7 @@ def predict_project_model(project_id):
 @app.route("/api/upload-tiff", methods=["POST"])
 @login_required
 def upload_tiff():
+    """Upload and register a TIFF image for a project."""
     project_id = request.form.get("project_id", "")
     try:
         normalized_project_id = str(uuid.UUID(project_id))
@@ -1040,7 +1256,7 @@ def upload_tiff():
 )
 @login_required
 def serve_preview(project_id, filename):
-
+    """Serve a project preview image after checking project ownership."""
     try:
         normalized_project_id = str(uuid.UUID(project_id))
     except ValueError:
@@ -1080,7 +1296,7 @@ def serve_preview(project_id, filename):
 )
 @login_required
 def get_project_file(project_id, filename):
-
+    """Serve an authorized project-generated or uploaded file."""
     try:
         normalized_project_id = str(uuid.UUID(project_id))
     except ValueError:
@@ -1123,6 +1339,7 @@ def get_project_file(project_id, filename):
 )
 @login_required
 def get_main_image(project_id):
+    """Serve the project's main raster with a browser-compatible content type."""
     try:
         normalized_project_id = str(uuid.UUID(project_id))
     except ValueError:
@@ -1161,6 +1378,7 @@ def get_main_image(project_id):
 @app.route("/api/edge-detection", methods=["POST"])
 @login_required
 def edge_detection():
+    """Create a categorical edge raster from an uploaded TIFF."""
     uploaded = request.files.get("file")
 
     if uploaded is None or not uploaded.filename:

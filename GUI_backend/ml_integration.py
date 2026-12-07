@@ -8,9 +8,9 @@ from rasterio.transform import Affine
 from pixel_pipeline import run_pipeline, TrainingConfig
 from pixel_pipeline.extraction import densify_polygon
 from predict_image import predict_image
-from predict_image import predict_image
 
 def geometry_to_pixels(geometry, width, height):
+    """Rasterize a point, line, or polygon annotation into valid pixel coordinates."""
     geometry_type = geometry["type"]
     coordinates = geometry["coordinates"]
 
@@ -73,6 +73,7 @@ def build_training_records(
     width,
     height
 ):
+    """Expand labeled annotations into pixel-level ML training records."""
     records = []
 
     for annotation in annotations:
@@ -108,6 +109,7 @@ def build_training_records(
 
     return records
 def build_label_mapping(label_classes, annotations):
+    """Map project label IDs to stable numeric classes used by the model."""
     label_id_map = {}
     label_map = {}
 
@@ -117,6 +119,7 @@ def build_label_mapping(label_classes, annotations):
     }
 
     def register_label(label_id, name):
+        """Register an annotation label if it is present in the training set."""
         if label_id not in used_labels:
             return
 
@@ -157,6 +160,7 @@ def build_label_mapping(label_classes, annotations):
     return label_id_map, label_map
 
 def get_band_configuration(image_path, use_nir=False):
+    """Resolve raster band indexes and derived feature names for training."""
 
     with rasterio.open(image_path) as image:
         band_count = image.count
@@ -191,6 +195,7 @@ def train_project(
     output_dir,
     use_nir=False
 ):
+    """Convert project annotations into samples, train the RF model, and evaluate it."""
     output_dir = Path(output_dir)
 
     training_dir = output_dir / "training"
@@ -253,6 +258,7 @@ def apply_project_model(
     attempt_dir,
     use_nir=False
 ):
+    """Load a saved project model and predict a class raster and metrics."""
     attempt_dir = Path(attempt_dir)
 
     model_path = attempt_dir / "training" / "model.joblib"
